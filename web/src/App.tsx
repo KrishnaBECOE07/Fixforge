@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Box, Braces, Check,
-  CheckCheck, CheckCircle2, ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Code2,
+import { ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Braces, Check,
+  CheckCircle2, ChevronRight, Circle, CircleDot, Clock3, Code2,
   Copy, FileCode2, Fingerprint, FlaskConical, GitBranch, GitCompareArrows,
-  GitPullRequest, Layers3, LoaderCircle, LockKeyhole, PanelLeftClose, Play, Plus,
-  Search, Settings2, ShieldCheck, Sparkles, Terminal, Workflow, X, XCircle, Zap } from 'lucide-react'
+  GitPullRequest, Layers3, LoaderCircle, LockKeyhole, Monitor, Moon, Play, Plus,
+  Search, Settings2, ShieldCheck, Sparkles, Sun, Terminal, Workflow, X, XCircle } from 'lucide-react'
 import { api } from './api'
+import { applyTheme, colorSchemeQuery, readTheme, saveTheme } from './theme'
+import type { Theme } from './theme'
 import type { Change, Check as TestCheck, Config, Fixture, InferenceProvider, Metrics, ModelOutcome, Publication,
   PublicationPreview, Run, SourcePreview } from './types'
 
@@ -23,8 +25,59 @@ function readRoute(): {page: Page; runId: string | null} {
   return {page: ['runs', 'benchmarks', 'repositories', 'settings', 'guide'].includes(hash) ? hash as Page : 'runs', runId: null}
 }
 
-function Brand({compact = false}: {compact?: boolean}) {
-  return <div className="brand"><span className="brand-mark"><Braces size={23} strokeWidth={2.7} /></span>{!compact && <>FixForge<span className="version">BETA</span></>}</div>
+function Brand() {
+  return <div className="brand"><span className="brand-mark"><Braces size={21} strokeWidth={2.4} /></span><span>FixForge</span></div>
+}
+
+const workspacePages = [
+  {id: 'runs', label: 'Workbench', icon: Workflow},
+  {id: 'repositories', label: 'Repositories', icon: Layers3},
+  {id: 'benchmarks', label: 'Benchmark lab', icon: FlaskConical},
+] as const
+
+const resourcePages = [
+  {id: 'guide', label: 'Field guide', icon: BookOpen},
+  {id: 'settings', label: 'Settings', icon: Settings2},
+] as const
+
+const themes = [
+  {id: 'light', label: 'Light theme', icon: Sun},
+  {id: 'dark', label: 'Dark theme', icon: Moon},
+  {id: 'system', label: 'System theme', icon: Monitor},
+] as const
+
+function ThemeControl({theme, onChange}: {theme: Theme; onChange: (theme: Theme) => void}) {
+  return <div className="theme-control" role="group" aria-label="Appearance">
+    {themes.map(({id, label, icon: Icon}) => <button key={id} type="button" title={label}
+      aria-label={label} aria-pressed={theme === id} onClick={() => onChange(id)}>
+      <Icon size={16} aria-hidden="true" />
+    </button>)}
+  </div>
+}
+
+function SampleRepair({disabled, onStart}: {disabled: boolean; onStart: () => void}) {
+  return <section className="hero-panel" aria-labelledby="sample-title">
+    <div className="hero-copy">
+      <div className="hero-kicker"><FlaskConical size={15} /> Sample repair</div>
+      <h2 id="sample-title">A fix with proof.</h2>
+      <p>Follow a zero-payment bug from failing test to verified patch.</p>
+      <button className="button hero-action" disabled={disabled} onClick={onStart}>
+        <Play size={16} />Try a live demo<ArrowRight size={16} />
+      </button>
+      <span className="demo-caption">Runs locally without an API key.</span>
+    </div>
+    <div className="sample-preview">
+      <div className="sample-header"><span><FileCode2 size={17} />payments.py</span><span className="sample-additions">+2 lines</span></div>
+      <div className="sample-code" aria-label="Sample patch for a zero-value payment">
+        <div className="sample-change"><span aria-hidden="true">+</span><code>if amount == 0:</code></div>
+        <div className="sample-change"><span aria-hidden="true">+</span><code>{'    return 0.0'}</code></div>
+        <div><span aria-hidden="true">&nbsp;</span><code>return fee / amount</code></div>
+      </div>
+      <div className="sample-result"><span className="sample-shield"><ShieldCheck size={19} /></span>
+        <div><strong>Four verification gates</strong><small>Baseline · Regression · Patch · Replay</small></div>
+      </div>
+    </div>
+  </section>
 }
 function Status({run}: {run: Run}) {
   const Icon = run.status === 'review' ? GitPullRequest : run.status === 'approved' ? CheckCircle2 : run.status === 'failed' || run.status === 'rejected' ? XCircle : active(run) ? LoaderCircle : Circle
@@ -35,6 +88,7 @@ function Empty({icon, title, children}: {icon: ReactNode; title: string; childre
 }
 
 export default function App() {
+  const [theme, setTheme] = useState<Theme>(readTheme)
   const [page, setPage] = useState<Page>(() => readRoute().page)
   const [runs, setRuns] = useState<Run[]>([])
   const [fixtures, setFixtures] = useState<Fixture[]>([])
@@ -51,6 +105,14 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const selectedId = useRef<string | null>(readRoute().runId)
   const announce = (message: string) => setNotice(message)
+  useEffect(() => {
+    applyTheme(theme)
+    if (theme !== 'system') return
+    const preference = window.matchMedia(colorSchemeQuery)
+    const sync = () => applyTheme('system')
+    preference.addEventListener('change', sync)
+    return () => preference.removeEventListener('change', sync)
+  }, [theme])
   const refresh = useCallback(async () => {
     try {
       const [nextRuns, nextMetrics] = await Promise.all([api<Run[]>('/runs'), api<Metrics>('/metrics')])
@@ -82,7 +144,15 @@ export default function App() {
     return () => window.removeEventListener('hashchange', route)
   }, [refresh])
   useEffect(() => {if (!notice) return; const t = setTimeout(() => setNotice(''), 5500); return () => clearTimeout(t)}, [notice])
-  const navigate = (next: Page) => {setPage(next); setSelected(null); selectedId.current = null; window.location.hash = next}
+  const selectedRunId = selected?.id
+  useEffect(() => {window.scrollTo(0, 0)}, [page, selectedRunId])
+  const navigate = (next: Page) => {
+    setPage(next)
+    setSelected(null)
+    selectedId.current = null
+    window.location.hash = next
+    window.scrollTo(0, 0)
+  }
   const openRun = async (run: Run) => {
     selectedId.current = run.id; setSelected(run); setPage('runs')
     window.location.hash = `repair/${run.id}`
@@ -111,46 +181,108 @@ export default function App() {
   const waiting = runs.filter(r => r.status === 'review').length
   const filtered = runs.filter(r => (filter === 'all' || (filter === 'active' ? active(r) : r.status === filter)) &&
     `${r.title} ${r.repo} ${r.id}`.toLowerCase().includes(query.toLowerCase()))
-  const header = {runs: 'Repair workbench', benchmarks: 'Benchmark lab', repositories: 'Repositories', settings: 'Workspace settings', guide: 'Field guide'}[page]
+  const header = [...workspacePages, ...resourcePages].find(item => item.id === page)?.label ?? 'Workbench'
+  const navButton = ({id, label, icon: Icon}: (typeof workspacePages | typeof resourcePages)[number]) =>
+    <button key={id} type="button" className={page === id ? 'nav-item active' : 'nav-item'}
+      aria-current={page === id ? 'page' : undefined} aria-label={label} title={label} onClick={() => navigate(id)}>
+      <Icon size={18} aria-hidden="true" />
+      {id === 'benchmarks' ? <><span className="nav-label desktop-label">{label}</span><span className="nav-label mobile-label">Benchmarks</span></>
+        : <span className="nav-label">{label}</span>}
+      {id === 'runs' && waiting > 0 && <span className="nav-count">{waiting}</span>}
+    </button>
 
   return <div className="app-shell">
     <aside className="sidebar">
       <Brand />
-      <button className="workspace-switch" onClick={() => navigate('settings')}><span className="workspace-avatar">K</span><span>Personal workspace<small>Local development</small></span><ChevronDown size={14} /></button>
-      <div className="nav-caption">WORKSPACE</div>
-      <nav aria-label="Main navigation">
-        <button className={page === 'runs' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('runs')}><Workflow size={18} />Repair workbench{waiting > 0 && <span className="nav-count">{waiting}</span>}</button>
-        <button className={page === 'repositories' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('repositories')}><Layers3 size={18} />Repositories</button>
-        <button className={page === 'benchmarks' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('benchmarks')}><FlaskConical size={18} />Benchmark lab<span className="nav-new">LAB</span></button>
+      <button className="workspace-switch" type="button" onClick={() => navigate('settings')} title="Workspace settings">
+        <span className="workspace-avatar"><Terminal size={17} /></span>
+        <span className="workspace-name">Local workspace<small>Personal project</small></span>
+        <ChevronRight size={15} />
+      </button>
+      <nav className="sidebar-nav" aria-label="Main navigation">
+        <div className="nav-group">
+          <div className="nav-caption">Workspace</div>
+          {workspacePages.map(navButton)}
+        </div>
+        <div className="nav-group">
+          <div className="nav-caption">Resources</div>
+          {resourcePages.map(navButton)}
+        </div>
       </nav>
-      <div className="nav-caption secondary-caption">RESOURCES</div>
-      <nav aria-label="Resources">
-        <button className={page === 'guide' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('guide')}><BookOpen size={18} />Field guide<ArrowUpRight size={13} className="nav-end" /></button>
-        <button className={page === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => navigate('settings')}><Settings2 size={18} />Settings</button>
-      </nav>
-      <div className="sidebar-bottom"><div className="local-card"><span className="live-dot" /><b>Built to stay in your control</b><p>Every patch stops at your review.</p><div><LockKeyhole size={12} />Local-first workspace</div></div>
-      <button className="profile" onClick={() => navigate('settings')}><span className="profile-avatar">K</span><span>Your workspace<small>Personal account</small></span><Settings2 size={16} /></button></div>
+      <div className="sidebar-footer"><LockKeyhole size={15} /><span>Local edition</span><code>v{config?.version ?? '0.2.0'}</code></div>
     </aside>
     <div className="main-shell">
-      <header className="topbar"><div className="breadcrumb"><PanelLeftClose size={17} /><span className="crumb-divider" />Workspace<ChevronRight size={13} /><b>{header}</b></div><div className="topbar-right"><span className="local-label"><span className={connection ? 'live-dot' : 'live-dot offline'} />{connection ? 'Local engine connected' : 'Engine disconnected'}</span><span className="key-hint">v{config?.version ?? '0.2.0'}</span><span className="mini-avatar">K</span></div></header>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="breadcrumb"><span>Workspace</span><ChevronRight size={14} aria-hidden="true" /><b>{header}</b></div>
+          <div className="mobile-brand"><Brand /></div>
+          <div className="topbar-right">
+            <span className="local-label" title={connection ? 'Local engine connected' : 'Engine disconnected'}>
+              <span className={connection ? 'live-dot' : 'live-dot offline'} />
+              <span>{connection ? 'Engine connected' : 'Engine disconnected'}</span>
+            </span>
+            <ThemeControl theme={theme} onChange={next => {setTheme(next); saveTheme(next)}} />
+          </div>
+        </div>
+      </header>
       <main>
-        {!connection && <div className="connection-banner" role="alert"><XCircle size={16} />Cannot reach the engine. Start it with <code>python -m fixforge</code>. Retrying automatically.</div>}
+        {!connection && <div className="connection-banner" role="alert"><XCircle size={17} /><span>Cannot reach the engine. Start it with <code>python -m fixforge</code>. Retrying automatically.</span></div>}
         {page === 'runs' && !selected && <>
-          <div className="page-heading"><div className="eyebrow"><span />THE REPAIR WORKBENCH</div><div className="heading-line"><div><h1>Better fixes. Backed by evidence.</h1><p>Turn issues into verified patches. Keep the final call.</p></div><button className="button primary" onClick={() => setModal(true)}><Plus size={17} />New repair</button></div></div>
-          <div className="hero-panel"><div className="hero-copy"><div className="hero-kicker"><Sparkles size={14} />SOFTWARE REPAIR, WITH RECEIPTS</div><h2>From a bug report<br />to a fix you can trust.</h2><p>FixForge connects the code, the cause, and the proof.<br className="desktop-break" /> See what changed. Know why it works.</p><button className="button dark" disabled={busy || !connection} onClick={() => {void start({provider: 'demo', fixture_id: 'payment-zero'}).catch(() => {})}}><Play size={14} fill="currentColor" />Try a live demo<ArrowRight size={15} /></button><span className="demo-caption">Real tests. Curated patches. No API key needed.</span></div>
-          <div className="pipeline-art" aria-label="Issue, understand, repair, verify, review workflow"><div className="art-orbit orbit-one" /><div className="art-orbit orbit-two" /><div className="art-grid" /><div className="flow-issue"><CircleDot size={16} /><div><small>GITHUB ISSUE #142</small><b>Zero amount crashes payment API</b></div><span className="tiny-tag">bug</span></div><div className="flow-line line-one" /><div className="flow-steps"><div><Braces size={19} /><span>Understand</span></div><span className="step-connector" /><div className="forge-step"><Zap size={20} /><span>Repair</span></div><span className="step-connector" /><div><ShieldCheck size={19} /><span>Verify</span></div></div><div className="flow-line line-two" /><div className="flow-proof"><div className="proof-icon"><CheckCheck size={19} /></div><div><b>Evidence attached. Ready for you.</b><small><span className="live-dot" />Regression reproduced<span className="proof-divider">/</span>All tests passed</small></div><GitPullRequest size={18} /></div><span className="art-label"><Fingerprint size={12} />Every claim has a trace.</span></div></div>
-          <div className="stats-grid"><Stat label="Total repairs" value={String(metrics?.total ?? 0)} detail="Across this workspace" icon={<Workflow size={17} />} /><Stat label="Verified fixes" value={String(metrics?.verified ?? 0)} detail="Regression proven, tests passed" icon={<ShieldCheck size={17} />} /><Stat label="Awaiting your review" value={String(waiting)} detail="Your approval is the final gate" icon={<GitPullRequest size={17} />} /><Stat label="Verification rate" value={metrics?.success_rate == null ? '—' : `${metrics.success_rate}%`} detail={metrics?.completed ? `${metrics.completed} completed local runs` : 'Measured once your first run finishes'} icon={<GitCompareArrows size={17} />} /></div>
-          <section className="runs-section"><div className="section-heading"><div><h2>Repair activity<span className="count-chip">{runs.length}</span></h2><p>Every investigation, from first hypothesis to final review.</p></div><span className="quiet-label"><span className="live-dot" />Live updates</span></div>
-          <div className="table-panel"><div className="table-toolbar"><div className="filter-tabs">{[['all', 'All repairs'], ['active', 'In progress'], ['review', 'Needs review'], ['approved', 'Approved']].map(([value, label]) => <button key={value} className={filter === value ? 'selected' : ''} onClick={() => setFilter(value)}>{label}{value === 'review' && waiting > 0 && <span>{waiting}</span>}</button>)}</div><label className="search-box"><Search size={15} /><input aria-label="Search repairs" placeholder="Search repairs..." value={query} onChange={e => setQuery(e.target.value)} /></label></div>
-          {loading ? <div className="loading-row"><LoaderCircle size={18} className="spin" />Connecting to your workspace…</div> : filtered.length > 0 ? <div className="table-scroll"><table className="run-table"><thead><tr><th>ISSUE / REPAIR</th><th>STATUS</th><th>EVIDENCE</th><th>STARTED</th><th /></tr></thead><tbody>{filtered.map(run => <tr key={run.id} onClick={() => {void openRun(run)}}><td><button className="issue-cell" onClick={e => {e.stopPropagation(); void openRun(run)}}><span className="issue-icon"><CircleDot size={17} /></span><span><b>{run.title}</b><small>{run.repo}<span>·</span>{run.number ? `#${run.number}` : run.id}<span>·</span>{run.provider === 'demo' ? 'Demo' : 'AI repair'}</small></span></button></td><td><Status run={run} /></td><td>{run.evidence ? <span className="evidence-cell"><Fingerprint size={14} />{run.checks.length} gates verified</span> : <span className="muted">{run.status === 'failed' ? 'Incomplete' : 'Collecting…'}</span>}</td><td className="muted">{shortTime(run.created_at)}</td><td><ArrowUpRight size={16} /></td></tr>)}</tbody></table></div> : runs.length === 0 ? <div className="first-run"><div className="first-run-symbol"><GitBranch size={24} /><span><Plus size={11} /></span></div><div><h3>Your first verified fix starts here</h3><p>Run a sample issue or connect a Python repository to begin.</p></div><button className="button secondary" onClick={() => setModal(true)}>Start a repair<ArrowRight size={14} /></button></div> : <Empty icon={<Search size={22} />} title="No matching repairs">Try another search or activity filter.</Empty>}</div></section>
-          <div className="principles"><div><Fingerprint size={19} /><span><b>Proof, before confidence</b><small>A failing test first. A verified fix second.</small></span></div><div><Box size={19} /><span><b>Bounded by design</b><small>Isolated runs. Minimal changes. Clear limits.</small></span></div><div><GitPullRequest size={19} /><span><b>Your code. Your decision.</b><small>Nothing ships without your review.</small></span></div></div>
+          <div className="page-heading heading-line">
+            <div><h1>Repair workbench</h1><p>Run repairs, inspect the evidence, and review the patch.</p></div>
+            <button className="button primary" onClick={() => setModal(true)}><Plus size={18} />New repair</button>
+          </div>
+          <SampleRepair disabled={busy || !connection}
+            onStart={() => {void start({provider: 'demo', fixture_id: 'payment-zero'}).catch(() => {})}} />
+          <div className="stats-grid" aria-label="Workspace metrics">
+            <Stat label="Total repairs" value={String(metrics?.total ?? 0)} detail="All runs in this workspace" icon={<Workflow size={19} />} />
+            <Stat label="Verified fixes" value={String(metrics?.verified ?? 0)} detail="Passed all verification gates" icon={<ShieldCheck size={19} />} />
+            <Stat label="Awaiting review" value={String(waiting)} detail="Ready for a human decision" icon={<GitPullRequest size={19} />} />
+            <Stat label="Verification rate" value={metrics?.success_rate == null ? '—' : `${metrics.success_rate}%`}
+              detail={metrics?.completed ? `${metrics.completed} completed local runs` : 'Available after the first run'} icon={<GitCompareArrows size={19} />} />
+          </div>
+          <section className="runs-section" aria-labelledby="activity-heading">
+            <div className="section-heading">
+              <h2 id="activity-heading">Repair activity<span className="count-chip">{runs.length}</span></h2>
+              {connection && <span className="quiet-label"><span className="live-dot" />Live updates</span>}
+            </div>
+            <div className="table-panel">
+              <div className="table-toolbar">
+                <div className="filter-tabs" role="group" aria-label="Filter repairs">
+                  {[['all', 'All repairs'], ['active', 'In progress'], ['review', 'Needs review'], ['approved', 'Approved']].map(([value, label]) =>
+                    <button key={value} className={filter === value ? 'selected' : ''} aria-pressed={filter === value}
+                      onClick={() => setFilter(value)}>{label}{value === 'review' && waiting > 0 && <span>{waiting}</span>}</button>)}
+                </div>
+                <label className="search-box"><Search size={16} /><input aria-label="Search repairs" placeholder="Search repairs" value={query} onChange={event => setQuery(event.target.value)} /></label>
+              </div>
+              {loading ? <div className="loading-row"><LoaderCircle size={18} className="spin" />Connecting to your workspace…</div>
+                : filtered.length > 0 ? <div className="table-scroll" tabIndex={0} role="region" aria-label="Repair activity table">
+                  <table className="run-table" role="table"><thead role="rowgroup"><tr role="row">
+                    <th scope="col" role="columnheader">Issue / repair</th><th scope="col" role="columnheader">Status</th><th scope="col" role="columnheader">Evidence</th><th scope="col" role="columnheader">Started</th><th scope="col" role="columnheader" aria-label="Open repair" />
+                  </tr></thead><tbody role="rowgroup">{filtered.map(run => <tr role="row" key={run.id} onClick={() => {void openRun(run)}}>
+                    <td role="cell"><button className="issue-cell" onClick={event => {event.stopPropagation(); void openRun(run)}}>
+                      <span className="issue-icon"><CircleDot size={18} /></span>
+                      <span><b>{run.title}</b><small>{run.repo}<span>·</span>{run.number ? `#${run.number}` : run.id}<span>·</span>{run.provider === 'demo' ? 'Demo' : 'AI repair'}</small></span>
+                    </button></td>
+                    <td role="cell"><Status run={run} /></td>
+                    <td role="cell">{run.evidence ? <span className="evidence-cell"><Fingerprint size={15} />{run.checks.length} gates verified</span>
+                      : <span className="muted">{run.status === 'failed' ? 'Incomplete' : 'Collecting…'}</span>}</td>
+                    <td role="cell" className="muted">{shortTime(run.created_at)}</td><td role="cell"><ArrowUpRight size={16} aria-hidden="true" /></td>
+                  </tr>)}</tbody></table>
+                </div> : runs.length === 0 ? <div className="first-run">
+                  <span className="first-run-symbol"><GitBranch size={23} /></span>
+                  <div><h3>No repairs yet</h3><p>Run a sample or start with a registered repository.</p></div>
+                  <button className="button secondary" onClick={() => setModal(true)}>Start a repair<ArrowRight size={15} /></button>
+                </div> : <Empty icon={<Search size={22} />} title="No matching repairs">Try another search or activity filter.</Empty>}
+            </div>
+          </section>
         </>}
         {page === 'runs' && selected && <RunDetail run={selected} busy={busy} onBack={() => navigate('runs')} onReview={review} notify={announce} onRetry={() => {
           if (selected.provider !== 'demo') setModal(selected)
           else void start({provider: 'demo', fixture_id: selected.fixture_id}).catch(() => {})
         }} />}
         {page === 'benchmarks' && <>
-          <PageHeading eyebrow="BENCHMARK LAB" title="Repair outcomes" description="Inspect local model runs and try the curated regression cases." />
+          <PageHeading title="Benchmark lab" description="Inspect local model runs and try the curated regression cases." />
           <div className="stats-grid">
             <Stat label="Curated cases" value={String(fixtures.length)} detail="Packaged regression challenges" icon={<FlaskConical size={17} />} />
             <Stat label="Demo runs" value={String(metrics?.demo_runs ?? 0)} detail="Use deterministic patches" icon={<Play size={17} />} />
@@ -174,12 +306,11 @@ export default function App() {
             </article>)}</div>
           </section>
         </>}
-        {page === 'repositories' && <><PageHeading eyebrow="REPOSITORY INTELLIGENCE" title="Understand the code before changing it." description="Server-registered repositories keep access explicit. FixForge works from bounded copies and never edits your original checkout." /><div className="panel"><div className="panel-heading"><h2>Registered repositories</h2><span className="count-chip">{config?.repositories.length ?? 0}</span></div>{config?.repositories.length ? config.repositories.map(repo => <div className="repo-row" key={repo}><Layers3 size={22} /><div><b>{repo}</b><small>Python AST indexing · unittest · Docker execution</small></div><button className="button secondary" onClick={() => setModal(true)}>New repair<Plus size={14} /></button></div>) : <Empty icon={<Layers3 size={25} />} title="Connect your first Python repository">Register a local path in your server configuration, then restart the engine.</Empty>}</div><div className="setup-panel"><div className="step-badge">01</div><div><h3>Add a repository to .env</h3><p>The browser selects a registered ID. It cannot request arbitrary filesystem paths.</p><pre>{'FIXFORGE_REPOSITORIES={"my-api":"C:/dev/my-api"}'}</pre></div></div><div className="setup-panel"><div className="step-badge">02</div><div><h3>Prepare the execution boundary</h3><p>Start the Linux Docker engine and pull the configured sandbox image. v0.2 supports standard-library Python projects with tests in <code>tests/test_*.py</code>.</p><pre>docker pull python:3.11-slim</pre></div></div><div className="setup-panel"><div className="step-badge">03</div><div><h3>Configure your AI provider</h3><p>{config?.ai_provider === 'ollama'
+        {page === 'repositories' && <><PageHeading title="Repositories" description="Server-registered repositories keep access explicit. FixForge works from bounded copies and never edits your original checkout." /><div className="panel"><div className="panel-heading"><h2>Registered repositories</h2><span className="count-chip">{config?.repositories.length ?? 0}</span></div>{config?.repositories.length ? config.repositories.map(repo => <div className="repo-row" key={repo}><Layers3 size={22} /><div><b>{repo}</b><small>Python AST indexing · unittest · Docker execution</small></div><button className="button secondary" onClick={() => setModal(true)}>New repair<Plus size={14} /></button></div>) : <Empty icon={<Layers3 size={25} />} title="Connect your first Python repository">Register a local path in your server configuration, then restart the engine.</Empty>}</div><div className="setup-panel"><div className="step-badge">01</div><div><h3>Add a repository to .env</h3><p>The browser selects a registered ID. It cannot request arbitrary filesystem paths.</p><pre>{'FIXFORGE_REPOSITORIES={"my-api":"C:/dev/my-api"}'}</pre></div></div><div className="setup-panel"><div className="step-badge">02</div><div><h3>Prepare the execution boundary</h3><p>Start the Linux Docker engine and pull the configured sandbox image. v0.2 supports standard-library Python projects with tests in <code>tests/test_*.py</code>.</p><pre>docker pull python:3.11-slim</pre></div></div><div className="setup-panel"><div className="step-badge">03</div><div><h3>Configure your AI provider</h3><p>{config?.ai_provider === 'ollama'
           ? <>Start Ollama at <code>127.0.0.1:11434</code> and pull the configured model. Use <code>python -m fixforge doctor</code> to check readiness.</>
           : <>Set <code>OPENAI_API_KEY</code> and <code>FIXFORGE_MODEL</code> in .env, then restart FixForge.</>}</p></div></div></>}
-        {page === 'settings' && <><PageHeading eyebrow="YOUR WORKSPACE" title="Small permissions. Clear boundaries." description="Configuration lives on your machine. Secrets are never entered into or returned by this interface." /><div className="settings-grid"><section className="panel"><div className="panel-heading"><h2>Engine configuration</h2><Terminal size={18} /></div><Setting label="Edition" value="Local-first · v0.2.0" /><Setting label="Model" value={config?.model ?? 'Loading…'} /><Setting label="AI output ceiling" value={config?.limits ? `${config.limits.output_tokens.toLocaleString()} tokens` : '—'} /><Setting label="Provider request timeout" value={config?.limits ? `${config.limits.provider_timeout_seconds} seconds` : '—'} /><Setting label="AI provider" value={config?.ai_configured ? (config.ai_provider === 'ollama' ? 'Ollama · local' : 'OpenAI · API key configured') : 'Not configured'} state={!!config?.ai_configured} /><Setting label="GitHub issue access" value={config?.github_configured ? 'Token configured' : 'Public issues only'} /><Setting label="Repository scope" value="Python / unittest / stdlib" /><Setting label="Registered repositories" value={String(config?.repositories.length ?? 0)} /></section><section className="panel"><div className="panel-heading"><h2>Repair policy</h2><ShieldCheck size={18} /></div>{['Human review required', 'Existing tests preserved', 'Five production files per patch', 'Network disabled for Docker tests', 'No host fallback for AI code', 'No automated pushes or merges'].map(t => <div className="policy-row" key={t}><CheckCircle2 size={15} />{t}</div>)}</section></div><div className="info-callout"><LockKeyhole size={20} /><div><b>Built for a single local operator.</b><p>This version binds to loopback. Multi-user authentication, remote workers, external attestations, and production hardening are roadmap items. Docker limits reduce risk; they are not a guarantee against hostile code.</p></div></div></>}
-        {page === 'guide' && <><PageHeading eyebrow="THE FIXFORGE METHOD" title="A green check should tell a story." description="One issue. A bounded investigation. Evidence you can inspect." /><div className="guide-grid">{[{icon: <CircleDot />, title: '01 / Start with a real contract', text: 'Pick a curated demo or provide an issue for a registered repository. State expected behavior and edge cases clearly.'}, {icon: <Braces />, title: '02 / Locate the cause', text: 'Python AST indexing identifies functions, classes and imports. Lexical relevance ranks source files for a bounded repair plan.'}, {icon: <FlaskConical />, title: '03 / Prove the bug exists', text: 'The existing suite must pass first. Then the new regression must fail against the original code. Import failures and zero discovered tests cannot pass the gate.'}, {icon: <ShieldCheck />, title: '04 / Verify the counterfactual', text: 'The identical named test set must pass on a patched copy. Then original production code is restored in a third copy: the same failure signatures must return. Existing tests stay intact.'}, {icon: <Fingerprint />, title: '05 / Inspect the receipts', text: 'Evidence binds the source revision, issue, explanation, patch, named outcomes and provider receipt. Repository approval checks for source drift. These hashes are local integrity checks, not external signatures.'}, {icon: <GitPullRequest />, title: '06 / Make the final call', text: 'Read the diff, inspect the logs, then approve or reject the exact patch digest. Export a patch, evidence JSON, or review description. Review the GitHub destination and confirm publication to open a draft for an approved repository repair.'}].map(item => <article className="guide-card" key={item.title}><span>{item.icon}</span><h3>{item.title}</h3><p>{item.text}</p></article>)}</div><button className="button primary" onClick={() => setModal(true)}>Start an investigation<ArrowRight size={15} /></button></>}
-        <footer><span><Braces size={13} />FixForge <span className="footer-dot">·</span>Evidence-first software repair</span><span>Built for the fix. Designed for the review.</span></footer>
+        {page === 'settings' && <><PageHeading title="Settings" description="Configuration lives on your machine. Secrets are never entered into or returned by this interface." /><div className="settings-grid"><section className="panel"><div className="panel-heading"><h2>Engine configuration</h2><Terminal size={18} /></div><Setting label="Edition" value="Local-first · v0.2.0" /><Setting label="Model" value={config?.model ?? 'Loading…'} /><Setting label="AI output ceiling" value={config?.limits ? `${config.limits.output_tokens.toLocaleString()} tokens` : '—'} /><Setting label="Provider request timeout" value={config?.limits ? `${config.limits.provider_timeout_seconds} seconds` : '—'} /><Setting label="AI provider" value={config?.ai_configured ? (config.ai_provider === 'ollama' ? 'Ollama · local' : 'OpenAI · API key configured') : 'Not configured'} state={!!config?.ai_configured} /><Setting label="GitHub issue access" value={config?.github_configured ? 'Token configured' : 'Public issues only'} /><Setting label="Repository scope" value="Python / unittest / stdlib" /><Setting label="Registered repositories" value={String(config?.repositories.length ?? 0)} /></section><section className="panel"><div className="panel-heading"><h2>Repair policy</h2><ShieldCheck size={18} /></div>{['Human review required', 'Existing tests preserved', 'Five production files per patch', 'Network disabled for Docker tests', 'No host fallback for AI code', 'No automated pushes or merges'].map(t => <div className="policy-row" key={t}><CheckCircle2 size={15} />{t}</div>)}</section></div><div className="info-callout"><LockKeyhole size={20} /><div><b>Built for a single local operator.</b><p>This version binds to loopback. Multi-user authentication, remote workers, external attestations, and production hardening are roadmap items. Docker limits reduce risk; they are not a guarantee against hostile code.</p></div></div></>}
+        {page === 'guide' && <><PageHeading title="Field guide" description="How FixForge turns an issue into a verified patch." /><div className="guide-grid">{[{icon: <CircleDot />, title: 'Start with a real contract', text: 'Pick a curated demo or provide an issue for a registered repository. State expected behavior and edge cases clearly.'}, {icon: <Braces />, title: 'Locate the cause', text: 'Python AST indexing identifies functions, classes and imports. Lexical relevance ranks source files for a bounded repair plan.'}, {icon: <FlaskConical />, title: 'Prove the bug exists', text: 'The existing suite must pass first. Then the new regression must fail against the original code. Import failures and zero discovered tests cannot pass the gate.'}, {icon: <ShieldCheck />, title: 'Verify the counterfactual', text: 'The identical named test set must pass on a patched copy. Then original production code is restored in a third copy: the same failure signatures must return. Existing tests stay intact.'}, {icon: <Fingerprint />, title: 'Inspect the receipts', text: 'Evidence binds the source revision, issue, explanation, patch, named outcomes and provider receipt. Repository approval checks for source drift. These hashes are local integrity checks, not external signatures.'}, {icon: <GitPullRequest />, title: 'Make the final call', text: 'Read the diff, inspect the logs, then approve or reject the exact patch digest. Export a patch, evidence JSON, or review description. Review the GitHub destination and confirm publication to open a draft for an approved repository repair.'}].map(item => <article className="guide-card" key={item.title}><span>{item.icon}</span><h3>{item.title}</h3><p>{item.text}</p></article>)}</div><button className="button primary" onClick={() => setModal(true)}>Start an investigation<ArrowRight size={15} /></button></>}
       </main>
     </div>
     {modal && <NewRepair fixtures={fixtures} config={config} busy={busy} initialRun={typeof modal === 'object' ? modal : undefined} onClose={closeModal} onStart={start} />}
@@ -233,8 +364,8 @@ function ModelOutcomes({outcomes}: {outcomes: ModelOutcome[] | undefined}) {
   </section>
 }
 
-function PageHeading({eyebrow, title, description}: {eyebrow: string; title: string; description: string}) {
-  return <div className="page-heading"><div className="eyebrow"><span />{eyebrow}</div><h1>{title}</h1><p>{description}</p></div>
+function PageHeading({title, description}: {title: string; description: string}) {
+  return <div className="page-heading"><h1>{title}</h1><p>{description}</p></div>
 }
 function Setting({label, value, state}: {label: string; value: string; state?: boolean}) {
   return <div className="setting-row"><span>{label}</span><b>{state !== undefined && <span className={state ? 'live-dot' : 'live-dot offline'} />}{value}</b></div>
@@ -421,13 +552,13 @@ function RunDetail({run, busy, onBack, onReview, notify, onRetry}: {run: Run; bu
   }
   return <div className="run-detail"><button className="back-link" onClick={onBack}><ArrowLeft size={15} />All repairs</button><div className="detail-heading"><div><div className="detail-meta"><span>{run.repo}</span><span>/</span><span>{run.number ? `ISSUE #${run.number}` : run.id}</span><span className="tiny-tag">{run.provider === 'demo' ? 'CURATED DEMO' : 'AI REPAIR'}</span></div><h1>{run.title}</h1><div className="detail-status"><Status run={run} /><span><Clock3 size={13} />{shortTime(run.created_at)}</span><span>{duration(run.duration_ms)}</span></div></div>{complete && <a className="button secondary" href={`/api/runs/${run.id}/export/review`}><ArrowDownToLine size={15} />Review package</a>}</div>
     {run.error && <div className="error-callout" role="alert"><XCircle size={19} /><div><b>Verification stopped</b><p>{run.error}</p></div><button className="button secondary" disabled={busy} onClick={onRetry}>Retry<ArrowRight size={14} /></button></div>}
-    <div className="stage-bar">{stages.map(([key, label], i) => {const done = complete || run.events.some(e => stages.findIndex(s => s[0] === e.stage) > i); const ongoing = active(run) && currentStage === i; return <div key={key} className={done ? 'stage done' : ongoing ? 'stage ongoing' : 'stage'}><span>{done ? <Check size={13} /> : ongoing ? <LoaderCircle size={13} className="spin" /> : String(i + 1).padStart(2, '0')}</span>{label}{i < stages.length - 1 && <ChevronRight size={12} />}</div>})}</div>
+    <div className="stage-bar">{stages.map(([key, label], i) => {const done = complete || run.events.some(e => stages.findIndex(s => s[0] === e.stage) > i); const ongoing = active(run) && currentStage === i; return <div key={key} className={done ? 'stage done' : ongoing ? 'stage ongoing' : 'stage'}><span>{done ? <Check size={13} /> : ongoing ? <LoaderCircle size={13} className="spin" /> : <Circle size={8} />}</span>{label}{i < stages.length - 1 && <ChevronRight size={12} />}</div>})}</div>
     <div className="detail-tabs" role="tablist" aria-label="Repair evidence">{[['overview', 'Investigation', Workflow], ['diff', 'Code changes', GitCompareArrows], ['tests', 'Test evidence', Terminal], ['evidence', 'Evidence record', Fingerprint]].map(([value, label, Icon]) => {const TabIcon = Icon as typeof Workflow; return <button key={value as string} role="tab" aria-selected={tab === value} className={tab === value ? 'selected' : ''} onClick={() => setTab(value as string)}><TabIcon size={16} />{label as string}{value === 'diff' && run.files.length > 0 && <span className="count-chip">{run.files.length}</span>}</button>})}</div>
     {tab === 'overview' && <div className="investigation-grid"><div><section className="panel issue-panel"><div className="panel-heading"><h2><CircleDot size={16} />The issue</h2></div><p className="issue-body">{run.body}</p>{run.rationale && <><div className="inner-divider" /><div className="panel-heading"><h2><Braces size={16} />Root cause & repair</h2></div><p className="issue-body">{run.rationale}</p></>}</section><section className="panel timeline-panel"><div className="panel-heading"><h2>Investigation timeline</h2><span className="quiet-label">{run.events.length} events</span></div>{!run.events.length && <div className="loading-row"><LoaderCircle size={16} className="spin" />Waiting for the worker…</div>}<div className="timeline">{run.events.map((event, i) => <article className="timeline-event" key={event.seq}><span className={event.stage === 'failed' ? 'timeline-dot failed' : 'timeline-dot'}>{i === run.events.length - 1 && active(run) ? <LoaderCircle size={12} className="spin" /> : event.stage === 'failed' ? <X size={12} /> : <Check size={12} />}</span><div><h3>{event.title}<time>{shortTime(event.at)}</time></h3><p>{event.detail}</p><span className="event-hash">{event.hash.slice(0, 12)}</span></div></article>)}</div></section></div><aside className="investigation-aside"><section className="panel"><div className="panel-heading"><h2>Verification contract</h2><ShieldCheck size={17} /></div>{['Existing suite passes', 'Regression fails before fix', 'Full suite passes after fix', 'Existing tests preserved', 'Same named tests preserved', 'Original failures replayed', 'Human review required'].map((label, i) => <div className="contract-row" key={label}>{complete || (i === 0 && run.checks[0]?.passed) || (i === 1 && reproduced) ? <CheckCircle2 size={16} /> : <Circle size={16} />}<span>{label}</span></div>)}</section><section className="panel"><div className="panel-heading"><h2>Repository map</h2><Code2 size={17} /></div>{run.index.length === 0 ? <p className="aside-note">Source indexing starts when the worker picks up this run.</p> : run.index.map(entry => <div className="index-entry" key={entry.path}><div><FileCode2 size={14} /><b>{entry.path}</b><small>{entry.lines} lines</small></div>{entry.symbols.map(s => <span key={`${s.name}-${s.line}`}><span className="symbol-type">{s.kind === 'class' ? 'C' : 'ƒ'}</span>{s.name}<small>L{s.line}</small></span>)}</div>)}</section></aside></div>}
     {tab === 'diff' && <section className="diff-view panel"><div className="panel-heading"><h2>{run.files.length} changed files</h2><span className="diff-count"><b>+{run.files.reduce((a, f) => a + f.additions, 0)}</b><span>−{run.files.reduce((a, f) => a + f.deletions, 0)}</span></span></div>{!run.files.length ? <Empty icon={<GitCompareArrows size={24} />} title="The patch is still taking shape">Code changes appear after the planner proposes a valid repair.</Empty> : <div className="diff-layout"><aside>{run.files.map((f, i) => <button key={f.path} className={file === i ? 'selected' : ''} onClick={() => setFile(i)}><FileCode2 size={15} /><span>{f.path}</span><small className={f.kind === 'added' ? 'new-file' : ''}>{f.kind === 'added' ? 'A' : 'M'}</small></button>)}</aside><div className="diff-code"><div className="diff-file-heading"><span><FileCode2 size={14} />{run.files[file]?.path}</span><button className="icon-button" aria-label="Copy file diff" onClick={() => {void copy(run.files[file]?.diff ?? '')}}><Copy size={14} /></button></div>{run.files[file] && <Diff change={run.files[file]} />}</div></div>}</section>}
     {tab === 'tests' && <TestEvidence run={run} selected={log} onSelect={setLog} />}
     {tab === 'evidence' && <section className="panel evidence-panel"><div className="panel-heading"><h2><Fingerprint size={18} />Evidence record</h2>{run.evidence && <span className={`status ${run.integrity_valid === false ? 'failed' : 'approved'}`}><ShieldCheck size={13} />{run.integrity_valid === true ? 'Integrity verified' : run.integrity_valid === false ? 'Integrity failed' : 'Checking integrity…'}</span>}</div>{!run.evidence ? <Empty icon={<Fingerprint size={25} />} title="Evidence has not been sealed">A record is created only after all verification contracts pass.</Empty> : <><p className="evidence-intro">This record binds the code snapshot, proposed changes and test results. Approval applies to this exact patch. Evidence v{run.evidence.version ?? 1}.</p><EvidenceReceipt run={run} />{[['Source snapshot', run.evidence.source_sha256], ['Patch SHA-256', run.evidence.patch_sha256], ['Manifest SHA-256', run.evidence.manifest_sha256]].map(([label, value]) => <div className="digest-row" key={label}><span>{label}</span><code>{value}</code><button className="icon-button" aria-label={`Copy ${label}`} onClick={() => {void copy(value)}}><Copy size={14} /></button></div>)}<div className="evidence-downloads"><a className="button secondary" href={`/api/runs/${run.id}/export/evidence`}><ArrowDownToLine size={14} />Evidence JSON</a><a className="button secondary" href={`/api/runs/${run.id}/export/patch`}><ArrowDownToLine size={14} />Unified patch</a><a className="button secondary" href={`/api/runs/${run.id}/export/review`}><ArrowDownToLine size={14} />Review description</a></div><div className="limitations"><b>What this record proves — and its limits</b>{run.evidence.limitations.map(l => <p key={l}>{l}</p>)}</div></>}</section>}
-    {complete && <section className="review-gate"><div className="review-gate-icon"><GitPullRequest size={23} /></div><div className="review-gate-copy"><h2>{run.status === 'review' ? 'The evidence is in. The decision is yours.' : run.status === 'approved' ? 'You approved this exact patch.' : 'This patch was rejected.'}</h2><p>{run.status === 'review' ? 'Inspect the changes and test output, then record your review. Approval stays local.' : 'Your decision is saved with the patch digest.'}</p>{run.decision?.note && <p className="decision-note">“{run.decision.note}”</p>}{run.status === 'review' && <textarea aria-label="Review note" placeholder="Add a review note (optional)…" rows={2} maxLength={2000} value={note} onChange={e => setNote(e.target.value)} />}</div>{run.status === 'review' && <div className="review-buttons"><button className="button secondary" disabled={busy} onClick={() => {void onReview('reject', note)}}><X size={14} />Reject</button><button className="button primary" disabled={busy || run.integrity_valid === false} onClick={() => {void onReview('approve', note)}}>{busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}Approve patch</button></div>}</section>}
+    {complete && <section className={`review-gate ${run.status}`}><div className="review-gate-icon"><GitPullRequest size={23} /></div><div className="review-gate-copy"><h2>{run.status === 'review' ? 'Review this patch' : run.status === 'approved' ? 'You approved this exact patch.' : 'This patch was rejected.'}</h2><p>{run.status === 'review' ? 'Inspect the changes and test output, then record your review. Approval stays local.' : 'Your decision is saved with the patch digest.'}</p>{run.decision?.note && <p className="decision-note">“{run.decision.note}”</p>}{run.status === 'review' && <textarea aria-label="Review note" placeholder="Add a review note (optional)…" rows={2} maxLength={2000} value={note} onChange={e => setNote(e.target.value)} />}</div>{run.status === 'review' && <div className="review-buttons"><button className="button secondary" disabled={busy} onClick={() => {void onReview('reject', note)}}><X size={14} />Reject</button><button className="button primary" disabled={busy || run.integrity_valid === false} onClick={() => {void onReview('approve', note)}}>{busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}Approve patch</button></div>}</section>}
     {run.status === 'approved' && run.provider !== 'demo' && run.source_revision?.kind === 'git' &&
       run.source_revision.dirty === false && run.integrity_valid === true && <GitHubPublication key={run.id} runId={run.id} />}
   </div>
@@ -519,7 +650,7 @@ function GitHubPublication({runId}: {runId: string}) {
 
 function Diff({change}: {change: Change}) {
   let before = 0, after = 0
-  return <div className="diff-lines">{change.diff.split('\n').filter((line, i, all) => i < all.length - 1 || line).map((line, i) => {
+  return <div className="diff-lines" tabIndex={0} role="region" aria-label="Unified diff">{change.diff.split('\n').filter((line, i, all) => i < all.length - 1 || line).map((line, i) => {
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line)
     if (hunk) {before = Number(hunk[1]) - 1; after = Number(hunk[2]) - 1}
     const meta = line.startsWith('@@') || line.startsWith('---') || line.startsWith('+++')
@@ -543,7 +674,7 @@ function TestLog({check}: {check: TestCheck}) {
         <span>{result.outcome}</span>
       </div>)}</div>
     </div>}
-    <div className="test-log"><div><span><Terminal size={14} />{check.label}</span><small>exit {check.exit_code}{check.timed_out ? ' · timed out' : ''}</small></div><pre>{check.log || 'No output captured.'}</pre></div>
+    <div className="test-log"><div><span><Terminal size={14} />{check.label}</span><small>exit {check.exit_code}{check.timed_out ? ' · timed out' : ''}</small></div><pre tabIndex={0} aria-label="Raw test output">{check.log || 'No output captured.'}</pre></div>
   </>
 }
 
@@ -555,7 +686,7 @@ function TestEvidence({run, selected, onSelect}: {run: Run; selected: number; on
         const expected = check.assessment ? check.assessment.accepted && check.assessment.expected_failure : index === 1 && reproduced
         const rejected = check.assessment?.accepted === false
         const label = rejected ? 'Gate rejected' : expected ? 'Failed as required' : check.passed ? 'Passed' : 'Failed'
-        return <button key={check.label} className={selected === index ? 'check-card selected' : 'check-card'} onClick={() => onSelect(index)}>
+        return <button key={check.label} aria-pressed={selected === index} className={selected === index ? 'check-card selected' : 'check-card'} onClick={() => onSelect(index)}>
           {rejected ? <XCircle size={19} className="failed-icon" /> : expected ? <CircleDot size={19} className="expected-failure" /> : check.passed ? <CheckCircle2 size={19} /> : <XCircle size={19} className="failed-icon" />}
           <span className="check-label">{check.label}</span><strong>{label}</strong><small>{check.report?.tests ?? 0} tests<span>·</span>{duration(check.duration_ms)}</small>
         </button>
