@@ -54,12 +54,14 @@ def main() -> None:
     if args.command in {"handoff", "publish"}:
         settings = Settings.from_env()
         try:
-            run = Store(settings.data_dir).get(args.run_id)
+            store = Store(settings.data_dir)
+            run = store.get(args.run_id)
         except KeyError:
             raise SystemExit("Repair run not found") from None
         try:
             if args.command == "publish":
                 result = publish_repair(settings, run)
+                store.update(run["id"], publication=result)
                 label = "Existing pull request" if result["reused"] else "Draft pull request"
                 print(f"{label}: {result['url']}")
             else:

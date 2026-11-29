@@ -79,11 +79,15 @@ class GitHubAPI:
                                                      title=title, body=body))
 
 
+def publication_credentials_configured(settings: Settings) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]+", settings.github_publish_token))
+
+
 def _publication_target(settings: Settings, repository_id: str | None) -> GitHubTarget:
     target = (settings.github_targets or {}).get(repository_id)
     if target is None:
         raise ValueError("Configure a GitHub publication target for this registered repository")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", settings.github_publish_token):
+    if not publication_credentials_configured(settings):
         raise ValueError("Set a valid FIXFORGE_GITHUB_PUBLISH_TOKEN locally")
     return target
 

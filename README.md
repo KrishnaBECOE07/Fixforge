@@ -10,7 +10,7 @@ The workbench runs the original test suite, reproduces the defect with a new reg
 
 Follow the payment sample from issue to approval, see the four verification gates, or inspect the evidence receipts. [Payment repair walkthrough](docs/demo/README.md) · [Verification preview](docs/screenshots/verification-v02.jpg) · [Evidence preview](docs/screenshots/evidence-v02.jpg)
 
-The scheduling pilot also records a real Ollama-generated billing patch that passed Docker verification and reached human review. [Recorded billing repair](examples/pilot/README.md#recorded-billing-repair)
+The scheduling pilot records a real Ollama-generated billing patch that passed Docker verification, received human approval, and was published as a GitHub draft. [Recorded billing repair](examples/pilot/README.md#recorded-billing-repair)
 
 ## Quick start
 
@@ -45,7 +45,7 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 - Responsive React/TypeScript workbench with light, dark and system themes, live run updates, and activity filters by run source and status.
 - Python AST indexing: functions, classes, imports, source hashes and lexical relevance ranking.
 - A bounded repair state machine with SQLite history and interrupted-worker recovery.
-- Three curated demo cases running actual Python tests: zero-value payments, empty pagination and whitespace normalization.
+- Four curated challenges run actual Python tests. Three verify repairs for payments, pagination, and whitespace. The incorrect-patch challenge shows the full suite blocking a candidate that only satisfies the new regression.
 - Local Ollama and OpenAI Responses adapters with structured proposals, local schema validation, one bounded attempt and usage receipts for standard-library Python repositories.
 - Local source review before inference. The review binds the issue text and Python files to the model and source revision.
 - Public/private GitHub **issue reading**, with an optional server-side token.
@@ -58,7 +58,7 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 - Approval/rejection bound to the exact verified patch digest.
 - Downloads: unified `.patch`, full evidence `.json`, and a Markdown review description.
 - Local Git handoff for an approved repair at a clean commit, with the patch and evidence in one ZIP.
-- Explicit publication of an approved repair to GitHub as a draft pull request from the workbench or CLI.
+- Explicit publication of an approved repair to GitHub as a draft pull request from the workbench or CLI. The repair record saves the confirmed PR link.
 - The Benchmark Lab displays the published four-case evaluation alongside separate local AI outcomes and curated challenges. Local results show model and regression author, how many runs reached review, where they stopped, p50 and p95 times, and token totals when recorded.
 - Repositories shows each registered checkout’s Git revision, working tree, Python file count, GitHub mapping, and recorded AI repairs. Settings runs the same preflight checks and verifies read access to the configured GitHub base branch.
 

@@ -23,7 +23,7 @@ from .intelligence import index_repository, read_sources
 from .metrics import model_outcomes
 from .providers import check_ollama_model, check_openai_model, read_github_issue
 from .provenance import assert_source_current, capture_source, git_state
-from .publisher import check_publication_access, preview_publication, publish_repair
+from .publisher import check_publication_access, preview_publication, publication_credentials_configured, publish_repair
 from .sandbox import docker_available, resolve_docker_image
 from .store import Store, verify_record
 
@@ -189,6 +189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "repositories": list((settings.repositories or {}).keys()),
                 "github_issue_repositories": {key: target.repo for key, target in (settings.github_targets or {}).items()},
                 "demo_available": True, "github_configured": bool(settings.github_token),
+                "github_publish_configured": publication_credentials_configured(settings),
                 "limits": {"context_chars": limits["context_chars"],
                            "output_tokens": limits["output_tokens"],
                            "provider_timeout_seconds": limits["timeout_seconds"],
@@ -344,7 +345,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             if data.sha256 != preview_publication(settings, run)["sha256"]:
                 raise HTTPException(409, "The publication details changed. Review them again before publishing.")
-            return publish_repair(settings, run)
+            result = publish_repair(settings, run)
+            store.update(run_id, publication=result)
+            return result
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
         except OSError:

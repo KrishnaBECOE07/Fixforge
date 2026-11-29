@@ -1,7 +1,7 @@
 """Curated, deterministic cases. These are demonstrations, never AI claims."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -18,9 +18,10 @@ class Fixture:
     existing_test: str
     regression: str
     rationale: str
+    expected_outcome: str = "verified"
 
     def public(self) -> dict:
-        return {k: getattr(self, k) for k in ("id", "repo", "number", "title", "body", "tags")}
+        return {k: getattr(self, k) for k in ("id", "repo", "number", "title", "body", "tags", "expected_outcome")}
 
 
 FIXTURES = {
@@ -96,3 +97,16 @@ FIXTURES = {
         ),
     ]
 }
+
+# The regression passes under this candidate, but the pre-existing payment contract fails.
+FIXTURES["payment-overfit"] = replace(
+    FIXTURES["payment-zero"], id="payment-overfit", number=143,
+    title="Detect an incorrect repair",
+    body="A zero-value payment needs a zero fee rate. This candidate returns zero for every payment. "
+         "Run the full suite to see whether it preserves normal calculations and input validation.",
+    tags=("negative control", "payments"),
+    replacement='def fee_rate(amount: float, fee: float) -> float:\n    return 0.0\n',
+    rationale="The candidate satisfies the zero-value regression by always returning zero. "
+              "The full suite checks the behaviors that still need to be preserved.",
+    expected_outcome="blocked",
+)

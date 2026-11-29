@@ -7,7 +7,7 @@ from fixforge.store import verify_record
 from conftest import create_fixture
 
 
-@pytest.mark.parametrize("fixture_id", list(FIXTURES))
+@pytest.mark.parametrize("fixture_id", [fixture.id for fixture in FIXTURES.values() if fixture.expected_outcome == "verified"])
 def test_real_fail_to_pass_workflow(setup_engine, fixture_id):
     engine, store = setup_engine
     initial = create_fixture(store, fixture_id)

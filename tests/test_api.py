@@ -15,7 +15,9 @@ def client(tmp_path):
 
 def test_api_full_review_and_export(client):
     assert client.get("/api/health").json()["status"] == "ok"
-    assert len(client.get("/api/fixtures").json()) == 3
+    fixtures = client.get("/api/fixtures").json()
+    assert len(fixtures) == 4
+    assert [fixture["id"] for fixture in fixtures if fixture["expected_outcome"] == "blocked"] == ["payment-overfit"]
     response = client.post("/api/runs", json={"provider": "demo", "fixture_id": "payment-zero"})
     assert response.status_code == 202
     run_id = response.json()["id"]
@@ -37,6 +39,27 @@ def test_api_full_review_and_export(client):
     metrics = client.get("/api/metrics").json()
     assert metrics["approved"] == 1
     assert metrics["model_outcomes"] == []
+
+
+def test_incorrect_patch_challenge_stops_before_replay_or_approval(client):
+    response = client.post("/api/runs", json={"provider": "demo", "fixture_id": "payment-overfit"})
+    assert response.status_code == 202
+    endpoint = f"/api/runs/{response.json()['id']}"
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        run = client.get(endpoint).json()
+        if run["status"] not in {"queued", "running"}:
+            break
+        time.sleep(.05)
+
+    assert run["status"] == "failed" and run["expected_outcome"] == "blocked"
+    assert [check["assessment"]["accepted"] for check in run["checks"]] == [True, True, False]
+    outcomes = run["checks"][2]["report"]["outcomes"]
+    assert next(row for name, row in outcomes.items() if name.endswith("test_zero_invoice"))["outcome"] == "passed"
+    assert next(row for name, row in outcomes.items() if name.endswith("test_normal_fee"))["outcome"] == "failed"
+    assert run["evidence"] is None and run["decision"] is None
+    assert client.get(f"{endpoint}/export/patch").status_code == 409
+    assert client.post(f"{endpoint}/review", json={"decision": "approve", "patch_sha256": "a" * 64}).status_code == 409
 
 
 def test_model_outcomes_include_timeouts_and_keep_regression_authors_separate(client):

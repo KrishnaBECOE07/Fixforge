@@ -12,6 +12,7 @@ export type Run = {
   id: string; title: string; body: string; repo: string; number: number | null; provider: 'demo' | InferenceProvider;
   created_at: string; updated_at: string; status: string; stage: string; error: string | null;
   tags: string[]; fixture_id?: string; repository_id?: string; issue_url?: string; duration_ms?: number;
+  expected_outcome?: 'verified' | 'blocked'; publication?: Publication;
   supplied_regression?: string; reviewed_model?: string;
   events: {seq: number; at: string; stage: string; title: string; detail: string; hash: string}[];
   checks: Check[]; files: Change[]; rationale?: string; plan?: string[]; integrity_valid?: boolean;
@@ -46,10 +47,11 @@ export type PublicationPreview = {
   patch_sha256: string; evidence_sha256: string; sha256: string;
 }
 export type Publication = {url: string; number: number; state: 'open' | 'closed'; draft: boolean; reused: boolean}
-export type Fixture = {id: string; repo: string; number: number; title: string; body: string; tags: string[]}
+export type Fixture = {id: string; repo: string; number: number; title: string; body: string; tags: string[]; expected_outcome?: 'verified' | 'blocked'}
 export type Config = {version?: string; model: string; ai_provider: InferenceProvider; ai_configured: boolean; repositories: string[]; scope: string; github_configured: boolean;
   providers?: Record<InferenceProvider, {model: string; configured: boolean}>;
   github_issue_repositories?: Record<string, string>;
+  github_publish_configured?: boolean;
   limits?: {context_chars: number; output_tokens: number; provider_timeout_seconds: number; attempts: number}}
 export type ModelOutcome = {
   provider: InferenceProvider; model: string | null; regression_origin: 'operator' | 'model';

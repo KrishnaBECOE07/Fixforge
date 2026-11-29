@@ -10,11 +10,13 @@ import { active, duration, matchesSource, ModelOutcomes, providerNames, Workspac
 import type { RunSource } from './RunAnalytics'
 import { isReady, RepairReadiness } from './RepairReadiness'
 import { PublishedEvaluation } from './PublishedEvaluation'
+import { GitHubPublication, publicationBlock, publicationLabel } from './GitHubPublication'
+import type { PublicationPhase } from './GitHubPublication'
 import { RepositoryWorkspace, WorkspaceSettings } from './WorkspaceSetup'
 import { applyTheme, colorSchemeQuery, readTheme, saveTheme } from './theme'
 import type { Theme } from './theme'
 import type { Change, Check as TestCheck, Config, Fixture, InferenceProvider, Metrics, Publication, Readiness,
-  PublicationPreview, Run, SourcePreview } from './types'
+  Run, SourcePreview } from './types'
 
 type Page = 'runs' | 'benchmarks' | 'repositories' | 'settings' | 'guide'
 const statusNames: Record<string, string> = {queued: 'Queued', running: 'In progress', review: 'Ready for review', approved: 'Approved', rejected: 'Rejected', failed: 'Stopped'}
@@ -298,7 +300,7 @@ export default function App() {
         {page === 'runs' && routeRunId && !selected && <><button className="back-link" onClick={() => navigate('runs')}><ArrowLeft size={15} />All repairs</button>
           <div className="panel">{detailError ? <Empty icon={<CircleDot size={22} />} title="Repair unavailable">{detailError}</Empty>
             : <p className="loading-row" role="status"><LoaderCircle size={18} className="spin" />Loading repair evidence…</p>}</div></>}
-        {page === 'runs' && selected && selected.id === routeRunId && <RunDetail key={selected.id} run={selected} busy={busy} onBack={() => navigate('runs')} onReview={review} notify={announce} onRetry={() => {
+        {page === 'runs' && selected && selected.id === routeRunId && <RunDetail key={selected.id} run={selected} config={config} busy={busy} onBack={() => navigate('runs')} onReview={review} notify={announce} onRetry={() => {
           if (selected.provider !== 'demo') setModal(selected)
           else void start({provider: 'demo', fixture_id: selected.fixture_id}).catch(() => {})
         }} />}
@@ -313,6 +315,7 @@ export default function App() {
             </div></div>
             {fixtures.length ? <div className="case-grid">{fixtures.map(fixture => <article className="case-card" key={fixture.id}>
               <h3>{fixture.title}</h3>
+              {fixture.expected_outcome === 'blocked' && <span className="status failed challenge-control">Expected outcome · Blocked</span>}
               <p>{fixture.body}</p>
               <div className="tag-row">{fixture.tags.map(tag => <span key={tag}>{tag}</span>)}</div>
               <button className="button secondary" disabled={busy || !connection}
@@ -578,13 +581,21 @@ const detailViews = [
   {id: 'evidence', label: 'Evidence record', icon: Fingerprint},
 ] as const
 
-function RunDetail({run, busy, onBack, onReview, notify, onRetry}: {run: Run; busy: boolean; onBack: () => void; onReview: (d: 'approve' | 'reject', note: string) => Promise<void>; notify: (s: string) => void; onRetry: () => void}) {
+function RunDetail({run, config, busy, onBack, onReview, notify, onRetry}: {
+  run: Run; config: Config | null; busy: boolean; onBack: () => void;
+  onReview: (d: 'approve' | 'reject', note: string) => Promise<void>; notify: (s: string) => void; onRetry: () => void
+}) {
   const [view, setView] = useState<(typeof detailViews)[number]['id']>('overview')
   const [file, setFile] = useState(0)
   const [note, setNote] = useState('')
+  const [publicationPhase, setPublicationPhase] = useState<PublicationPhase>('idle')
+  const [latestPublication, setLatestPublication] = useState<Publication>()
   const complete = !!run.evidence
-  const canPublish = run.status === 'approved' && run.provider !== 'demo' && run.source_revision?.kind === 'git' &&
-    run.source_revision.dirty === false && run.integrity_valid === true
+  const publication = run.integrity_valid === true ? latestPublication ?? run.publication : undefined
+  const blockedPublication = publicationBlock(run, config)
+  const model = run.provider_record?.model || run.reviewed_model
+  const expectedBlock = run.expected_outcome === 'blocked' && run.status === 'failed' && run.checks.length === 3 &&
+    run.checks[0].assessment?.accepted && run.checks[1].assessment?.accepted && run.checks[2].assessment?.accepted === false
   const copy = async (value: string) => {
     try {await navigator.clipboard.writeText(value); notify('Copied to clipboard.')}
     catch {notify('Clipboard unavailable. Use the evidence export to copy the complete record.')}
@@ -596,15 +607,19 @@ function RunDetail({run, busy, onBack, onReview, notify, onRetry}: {run: Run; bu
       <div><div className="detail-meta"><span>{run.repo}</span><span aria-hidden="true">/</span>
         <span>{run.number != null ? `Issue #${run.number}` : run.id}</span>
         <span className="tiny-tag">{run.provider === 'demo' ? 'Curated demo' : 'AI repair'}</span>
-      </div><h1>{run.title}</h1><div className="detail-status"><Status run={run} /><span><Clock3 size={13} />
+      </div><h1>{run.title}</h1><div className="detail-provenance">
+        <span><Sparkles size={14} aria-hidden="true" />{run.provider === 'demo' ? 'Deterministic fixture' : <>{providerNames[run.provider]} · {model ? <code>{model}</code> : 'Model unrecorded'}</>}</span>
+        <span><FlaskConical size={14} aria-hidden="true" />{run.provider === 'demo' ? 'Fixture regression' : run.supplied_regression ? 'Operator-supplied regression' : 'Model-written regression'}</span>
+      </div><div className="detail-status"><Status run={run} /><span><Clock3 size={13} />
         <time dateTime={run.created_at}>{dateTime.format(new Date(run.created_at))}</time></span>
         {run.duration_ms != null && <span>{duration(run.duration_ms)}</span>}
       </div></div>
       {complete && <a className="button secondary" href={`/api/runs/${run.id}/export/review`}><ArrowDownToLine size={15} />Review package</a>}
     </div>
-    <RepairSummary run={run} />
+    <RepairSummary run={run} publicationStatus={publicationLabel(publication, blockedPublication, publicationPhase)} published={publication} />
     <GateSummary run={run} />
-    {run.error && <div className="error-callout" role="alert"><XCircle size={19} /><div><b>Repair stopped</b><p>{run.error}</p></div>
+    {run.error && <div className="error-callout" role="alert"><XCircle size={19} /><div><b>{expectedBlock ? 'Incorrect patch blocked before approval' : 'Repair stopped'}</b><p>{run.error}</p>
+      {expectedBlock && <p>The narrow regression passed, but the candidate changed existing behavior. Open Test evidence to inspect the failing baseline tests on the patched code.</p>}</div>
       <button className="button secondary" disabled={busy} onClick={onRetry}>Retry<ArrowRight size={14} /></button></div>}
     {active(run) && <ol className="stage-bar" aria-label="Repair progress">{stages.map(([key, label], i) => {
       const done = run.events.some(event => stages.findIndex(stage => stage[0] === event.stage) > i)
@@ -616,7 +631,7 @@ function RunDetail({run, busy, onBack, onReview, notify, onRetry}: {run: Run; bu
     <div className="detail-tabs" role="group" aria-label="Repair evidence views">{detailViews.map(({id, label, icon: Icon}) =>
       <button key={id} type="button" aria-pressed={view === id} className={view === id ? 'selected' : ''} onClick={() => setView(id)}>
         <Icon size={16} />{label}{id === 'diff' && run.files.length > 0 && <span className="count-chip">{run.files.length}</span>}</button>)}</div>
-    {view === 'overview' && <Investigation run={run} />}
+    {view === 'overview' && <Investigation run={run} onCopy={copy} />}
     {view === 'diff' && <RepairDiff files={run.files} running={active(run)} file={file} onFile={setFile} onCopy={copy} />}
     {view === 'tests' && <TestEvidence run={run} />}
     {view === 'evidence' && <EvidencePanel run={run} onCopy={copy} />}
@@ -636,11 +651,12 @@ function RunDetail({run, busy, onBack, onReview, notify, onRetry}: {run: Run; bu
           {busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}Approve patch</button>
       </div>}
     </section>}
-    {canPublish && <GitHubPublication runId={run.id} />}
+    {run.status === 'approved' && run.provider !== 'demo' && <GitHubPublication runId={run.id} result={publication}
+      blocked={blockedPublication} phase={publicationPhase} onPhase={setPublicationPhase} onPublished={setLatestPublication} />}
   </div>
 }
 
-function RepairSummary({run}: {run: Run}) {
+function RepairSummary({run, publicationStatus, published}: {run: Run; publicationStatus: string; published?: Publication}) {
   const revision = run.source_revision
   const sourceLabel = revision?.kind === 'fixture' || (revision && run.provider === 'demo') ? 'Built-in fixture'
     : revision?.commit ? 'Git commit' : revision ? 'Captured source snapshot' : 'Source revision'
@@ -652,15 +668,13 @@ function RepairSummary({run}: {run: Run}) {
     <div><dt><ShieldCheck size={15} />Verification</dt><dd>{run.evidence
       ? run.integrity_valid === false ? 'Integrity check failed' : 'Evidence sealed'
       : active(run) ? 'Collecting evidence' : 'No sealed evidence'}</dd></div>
-    <div><dt><GitPullRequest size={15} />GitHub publication</dt><dd>{run.provider === 'demo' ? 'Local sample'
-      : run.status !== 'approved' ? 'Requires approval'
-      : revision?.kind !== 'git' || revision.dirty !== false ? 'Requires a clean Git revision'
-      : run.integrity_valid === false ? 'Integrity check failed'
-      : run.integrity_valid !== true ? 'Checking integrity…' : 'Managed in GitHub publication'}</dd></div>
+    <div><dt><GitPullRequest size={15} />GitHub publication</dt><dd><span aria-live="polite">{publicationStatus}</span>
+      {published && <small><a href={published.url} target="_blank" rel="noreferrer">Pull request #{published.number}<ArrowUpRight size={12} aria-hidden="true" /></a></small>}
+    </dd></div>
   </dl>
 }
 
-function Investigation({run}: {run: Run}) {
+function Investigation({run, onCopy}: {run: Run; onCopy: (value: string) => Promise<void>}) {
   return <div className="investigation-grid">
     <div>
       <section className="panel issue-panel">
@@ -676,12 +690,19 @@ function Investigation({run}: {run: Run}) {
       <section className="panel timeline-panel" aria-labelledby="timeline-title">
         <div className="panel-heading"><h2 id="timeline-title">Investigation timeline</h2><span className="quiet-label">{run.events.length} events</span></div>
         {!run.events.length && <p className="loading-row">{active(run) ? 'Waiting for the worker…' : 'No timeline events were recorded.'}</p>}
-        <div className="timeline">{run.events.map((event, i) => <article className="timeline-event" key={event.seq}>
+        <div className="timeline">{run.events.map((event, i) => {
+          const next = run.events[i + 1]
+          const elapsed = next ? Date.parse(next.at) - Date.parse(event.at) : NaN
+          return <article className="timeline-event" key={event.seq}>
           <span className={event.stage === 'failed' ? 'timeline-dot failed' : 'timeline-dot'}>
             {i === run.events.length - 1 && active(run) ? <LoaderCircle size={12} className="spin" /> : event.stage === 'failed' ? <X size={12} /> : <Check size={12} />}
           </span>
-          <div><h3>{event.title}<time dateTime={event.at}>{shortTime(event.at)}</time></h3><p>{event.detail}</p><span className="event-hash">{event.hash.slice(0, 12)}</span></div>
-        </article>)}</div>
+          <div><h3>{event.title}<time dateTime={event.at}>{shortTime(event.at)}</time>
+            {Number.isFinite(elapsed) && elapsed >= 0 && <span className="event-duration" title="Elapsed to the next recorded event">{duration(elapsed)}</span>}
+          </h3><p>{event.detail}</p><button type="button" className="event-hash" title="Copy full event hash" aria-label={`Copy event hash for ${event.title}`}
+            onClick={() => {void onCopy(event.hash)}}><Copy size={12} />{event.hash.slice(0, 12)}</button></div>
+          </article>
+        })}</div>
       </section>
     </div>
     <aside className="investigation-aside">
@@ -730,7 +751,8 @@ function EvidencePanel({run, onCopy}: {run: Run; onCopy: (value: string) => Prom
         <EvidenceReceipt run={run} />
         {[['Source snapshot', evidence.source_sha256], ['Patch SHA-256', evidence.patch_sha256], ['Manifest SHA-256', evidence.manifest_sha256]].map(([label, value]) =>
           <div className="digest-row" key={label}><span>{label}</span><code>{value}</code>
-            <button className="icon-button" aria-label={`Copy ${label}`} onClick={() => {void onCopy(value)}}><Copy size={14} /></button></div>)}
+            <button type="button" className="button secondary digest-copy" aria-label={`Copy ${label}`} onClick={() => {void onCopy(value)}}>
+              <Copy size={14} />Copy</button></div>)}
         <div className="evidence-downloads">
           <a className="button secondary" href={`/api/runs/${run.id}/export/evidence`}><ArrowDownToLine size={14} />Evidence JSON</a>
           <a className="button secondary" href={`/api/runs/${run.id}/export/patch`}><ArrowDownToLine size={14} />Unified patch</a>
@@ -738,90 +760,6 @@ function EvidencePanel({run, onCopy}: {run: Run; onCopy: (value: string) => Prom
         </div>
         <div className="limitations"><b>Evidence limitations</b>{evidence.limitations.map(limitation => <p key={limitation}>{limitation}</p>)}</div>
       </>}
-  </section>
-}
-
-function GitHubPublication({runId}: {runId: string}) {
-  const [preview, setPreview] = useState<PublicationPreview | null>(null)
-  const [result, setResult] = useState<Publication | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const heading = useRef<HTMLHeadingElement>(null)
-  const reviewButton = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    if (preview || result) heading.current?.focus()
-  }, [preview, result])
-
-  const review = async () => {
-    setBusy(true)
-    setError('')
-    try {
-      setPreview(await api<PublicationPreview>(`/runs/${runId}/publication-preview`))
-    } catch (error) {
-      setError((error as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const publish = async () => {
-    if (!preview) return
-    setBusy(true)
-    setError('')
-    try {
-      setResult(await api<Publication>(`/runs/${runId}/publication`, {sha256: preview.sha256}))
-    } catch (error) {
-      setError((error as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const cancel = () => {
-    setError('')
-    setPreview(null)
-    requestAnimationFrame(() => reviewButton.current?.focus())
-  }
-
-  return <section className="panel publication-panel" aria-labelledby="publication-heading">
-    <div className="panel-heading">
-      <h2 id="publication-heading" ref={heading} tabIndex={-1}>
-        <GitPullRequest size={18} />{preview && !result ? 'Confirm GitHub publication' : 'GitHub publication'}
-      </h2>
-    </div>
-    <div className="publication-content">
-      {result ? <div className="publication-actions">
-        <p>{result.state === 'closed' ? 'The matching pull request is closed.' :
-          result.draft ? 'The draft pull request is open.' : 'The matching pull request is open for review.'}</p>
-        <a className="button secondary" href={result.url} target="_blank" rel="noreferrer">
-          View pull request #{result.number}<ArrowUpRight size={14} />
-        </a>
-      </div> : <>
-        {preview ? <>
-          <p>FixForge will push the approved patch on a repair branch and open a draft pull request in this repository.</p>
-          <dl className="publication-details">
-            <dt>Repository</dt><dd><code>{preview.repo}</code></dd>
-            <dt>Base branch</dt><dd><code>{preview.base}</code></dd>
-            <dt>Verified commit</dt><dd><code>{preview.base_commit}</code></dd>
-            <dt>Repair branch</dt><dd><code>{preview.branch}</code></dd>
-            <dt>Patch SHA-256</dt><dd><code>{preview.patch_sha256}</code></dd>
-            <dt>Evidence SHA-256</dt><dd><code>{preview.evidence_sha256}</code></dd>
-          </dl>
-        </> : <p>Review where this approved patch will be published.</p>}
-        {error && <p className="publication-error" role="alert">{error}</p>}
-        <div className="publication-actions">
-          {preview ? <>
-            <button className="button secondary" disabled={busy} onClick={cancel}>Cancel</button>
-            <button className="button primary" disabled={busy} onClick={() => {void publish()}}>
-              {busy ? <><LoaderCircle size={14} className="spin" />Publishing…</> : <><GitPullRequest size={14} />Publish draft PR</>}
-            </button>
-          </> : <button className="button secondary" ref={reviewButton} disabled={busy} onClick={() => {void review()}}>
-            {busy ? <><LoaderCircle size={14} className="spin" />Loading destination…</> : 'Review GitHub destination'}
-          </button>}
-        </div>
-      </>}
-    </div>
   </section>
 }
 
@@ -864,7 +802,7 @@ const verificationGates = [
 
 function gateOutcome(run: Run, index: number) {
   const check = run.checks[index]
-  if (!check) return {label: active(run) ? 'Pending' : 'No result recorded', tone: '', icon: Circle}
+  if (!check) return {label: active(run) ? 'Pending' : run.status === 'failed' ? 'Not reached' : 'No result recorded', tone: '', icon: Circle}
   const reproduced = index === 1 && run.events.some(event => event.stage === 'patch')
   const accepted = check.assessment?.accepted ?? (check.passed || reproduced)
   if (!accepted) return {label: 'Gate failed', tone: 'failed', icon: XCircle}

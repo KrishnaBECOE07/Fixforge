@@ -249,9 +249,13 @@ def test_workbench_publication_requires_approval_and_exact_destination(pilot, mo
                               headers={"origin": "https://other.example"}).status_code == 403
         assert not calls
         assert workbench.post(f"{path}/publication", json=confirmation).json() == result
+        recorded = workbench.get(path).json()
+        assert recorded["publication"] == result and recorded["integrity_valid"]
         assert calls == [(configured, run["id"])]
 
     with TestClient(create_app(replace(configured, github_publish_token=""))) as unconfigured:
+        assert unconfigured.get(path).json()["publication"] == result
+        assert unconfigured.get("/api/config").json()["github_publish_configured"] is False
         missing_token = unconfigured.get(f"{path}/publication-preview")
         assert missing_token.status_code == 409
         assert "FIXFORGE_GITHUB_PUBLISH_TOKEN" in missing_token.json()["detail"]
