@@ -33,9 +33,14 @@ export type SourcePreview = {
   input: {issue: {title: string; body: string}; supplied_regression?: string;
     untrusted_repository: {path: string; source: string}[]};
 }
-export type Readiness = {checks: Record<'repository' | 'model' | 'docker' | 'image', {
-  status: 'ready' | 'blocked' | 'skipped'; detail: string
-}>}
+export type ReadinessCheck = {status: 'ready' | 'blocked' | 'skipped'; detail: string; hint?: string}
+export type Readiness = {checks: Record<'repository' | 'model' | 'docker' | 'image', ReadinessCheck>}
+export type Diagnostics = {checks: Record<'engine' | 'repository' | 'docker' | 'image' | 'openai' | 'ollama' | 'publishing', ReadinessCheck>}
+export type RepositoryStatus = {
+  id: string; python_files: number | null; readiness: ReadinessCheck;
+  source: {kind: 'git' | 'directory'; branch: string | null; commit: string | null; dirty: boolean | null} | null;
+  github: {repo: string; base: string} | null;
+}
 export type PublicationPreview = {
   repo: string; base: string; base_commit: string; branch: string;
   patch_sha256: string; evidence_sha256: string; sha256: string;

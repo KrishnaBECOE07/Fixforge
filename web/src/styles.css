@@ -828,7 +828,8 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
 
 /* Supporting pages and dialogs */
 .model-outcomes { margin-bottom: 26px; }
-.evaluation-link { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; padding: 16px 18px; }
+.published-evaluation { margin-bottom: 26px; }
+.evaluation-link { display: flex; align-items: center; gap: 14px; padding: 16px 18px; }
 .evaluation-link > div { min-width: 0; flex: 1; }
 .evaluation-link h2 { font-size: 16px; }
 .evaluation-link p { margin-top: 5px; color: var(--muted); font-size: 13px; }
@@ -841,6 +842,9 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
 .model-outcomes-table small { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; font-weight: 400; }
 .model-outcomes-table ul { margin: 0; padding: 0; list-style: none; }
 .model-outcomes-table li + li { margin-top: 3px; }
+.published-results { min-width: 620px; }
+.published-results tbody th { max-width: none; }
+.evaluation-note { padding: 11px 18px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
 .model-progress { display: block; width: 60px; height: 5px; margin-top: 6px; overflow: hidden; border-radius: 4px; background: var(--surface-raised); }
 .model-progress > span { display: block; height: 100%; border-radius: inherit; background: var(--success-dot); }
 .case-grid, .guide-grid, .settings-grid { display: grid; gap: 14px; }
@@ -873,20 +877,12 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
 }
 .guide-card > span svg { width: 19px; }
 .setup-panel { display: flex; align-items: flex-start; gap: 13px; margin-top: 14px; }
-.step-badge {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  flex: 0 0 32px;
-  border-radius: 7px;
-  font: 12px var(--mono);
-  color: var(--accent);
-  background: var(--accent-bg);
-}
+.setup-panel > svg { color: var(--accent); }
 .setup-panel > div:last-child { min-width: 0; flex: 1; }
+.setup-panel a { display: inline-block; margin-top: 7px; font-size: 13px; }
 .setup-panel pre {
-  margin-top: 10px;
+  min-width: 0;
+  flex: 1;
   padding: 9px;
   overflow: auto;
   border: 1px solid var(--border);
@@ -895,7 +891,34 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
   color: var(--text);
   font-size: 12px;
 }
-.repo-row, .setting-row, .policy-row {
+.setup-command > div { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+.setup-command > span { display: block; color: var(--muted); font-size: 12px; }
+.setup-command > span:empty { display: none; }
+.repository-setup { margin-top: 23px; }
+.repository-section-heading { flex-wrap: wrap; }
+.repository-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 405px), 1fr)); gap: 14px; }
+.repository-card-heading { display: flex; align-items: center; gap: 12px; padding: 15px 18px; }
+.repository-card-heading > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.repository-card-heading h3 { font-size: 17px; }
+.repository-card-heading p { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.repository-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--border); }
+.repository-inspection { padding: 0 18px 14px; }
+.repository-inspection .repair-readiness { margin-top: 0; }
+.repository-history { border-top: 1px solid var(--border); padding: 11px 18px; }
+.repository-history summary { width: fit-content; cursor: pointer; color: var(--accent); font-size: 13px; font-weight: 650; }
+.repository-history p { margin-top: 6px; color: var(--muted); font-size: 12px; }
+.repository-history ul { margin: 7px 0 0; padding: 0; list-style: none; }
+.repository-history li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; padding: 7px 0; border-top: 1px solid var(--border); font-size: 12px; }
+.repository-history a { overflow-wrap: anywhere; }
+.repository-history a svg { margin-left: 5px; }
+.repository-history li > span { color: var(--muted); }
+.system-diagnostics { margin-bottom: 16px; }
+.diagnostics-content { padding: 0 18px 16px; }
+.diagnostics-content > p { color: var(--muted); font-size: 13px; }
+.diagnostics-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 9px 10px; margin: 10px 0 12px; }
+.diagnostics-actions label { display: grid; min-width: 0; gap: 4px; color: var(--text); font-size: 12px; font-weight: 650; }
+.diagnostics-actions select { min-height: 38px; max-width: 100%; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface-soft); color: var(--ink); }
+.setting-row, .policy-row {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -904,11 +927,9 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
   color: var(--text);
   font-size: 13px;
 }
-.repo-row > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
-.repo-row > svg { color: var(--accent); }
-.repo-row small { display: block; color: var(--muted); font-size: 11px; }
 .setting-row { justify-content: space-between; }
-.setting-row b { display: flex; align-items: center; gap: 5px; color: var(--ink); text-align: right; overflow-wrap: anywhere; }
+.setting-row dd { min-width: 0; color: var(--ink); text-align: right; font-weight: 650; overflow-wrap: anywhere; }
+.setting-row dd small { display: block; color: var(--muted); font-size: 11px; font-weight: 400; }
 .policy-row svg { color: var(--success); }
 .modal-overlay {
   position: fixed;
@@ -1184,6 +1205,7 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
   .detail-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; }
   .detail-tabs button { justify-content: flex-start; }
   .gate-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .repository-setup { margin-top: 18px; }
 }
 @media (max-width: 440px) {
   .theme-control button { width: 32px; height: 32px; }

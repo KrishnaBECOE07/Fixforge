@@ -294,3 +294,48 @@ def test_unmapped_github_issue_is_rejected_before_fetching(tmp_path, monkeypatch
     with TestClient(create_app(settings)) as client:
         response = client.post("/api/source-preview", json={**issue, "issue_url": "https://github.com/a/b/issues/1"})
         assert response.status_code == 422 and "FIXFORGE_GITHUB_TARGETS" in response.json()["detail"]
+
+
+def test_registered_repository_inventory_returns_bounded_metadata(tmp_path, monkeypatch, preview_repository):
+    source, _ = preview_repository
+    settings = Settings(data_dir=tmp_path / "data", repositories={"pilot": source, "missing": tmp_path / "missing"},
+                        github_targets={"pilot": GitHubTarget("owner/project", "main")})
+
+    def checkout_state(path, *, include_branch):
+        assert path == source and include_branch
+        return {"kind": "git", "branch": "work", "commit": "a" * 40, "dirty": True, "git_status_sha256": "internal"}
+
+    monkeypatch.setattr("fixforge.api.git_state", checkout_state)
+    with TestClient(create_app(settings)) as client:
+        response = client.get("/api/repositories")
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        ready, missing = response.json()
+        assert ready["id"] == "pilot" and ready["python_files"] == 2 and ready["readiness"]["status"] == "ready"
+        assert ready["source"] == {"kind": "git", "branch": "work", "commit": "a" * 40, "dirty": True}
+        assert ready["github"] == {"repo": "owner/project", "base": "main"}
+        assert missing["source"] is None and missing["readiness"]["status"] == "blocked"
+        assert "not-in-preview" not in response.text and "git_status_sha256" not in response.text
+
+
+def test_system_diagnostics_share_preflight_and_check_only_registered_targets(tmp_path, monkeypatch, preview_repository):
+    source, _ = preview_repository
+    settings = Settings(data_dir=tmp_path / "data", repositories={"pilot": source},
+                        github_targets={"pilot": GitHubTarget("owner/project", "main")})
+    monkeypatch.setattr("fixforge.api.check_ollama_model", lambda _: None)
+    monkeypatch.setattr("fixforge.api.docker_available", lambda: False)
+    publishing = []
+    monkeypatch.setattr("fixforge.api.check_publication_access", lambda _settings, repo: publishing.append(repo))
+    with TestClient(create_app(settings)) as client:
+        preflight = client.post("/api/repair-preflight", json={"repository_id": "pilot", "provider": "ollama"}).json()["checks"]
+        response = client.post("/api/system-diagnostics", json={"repository_id": "pilot"})
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        diagnostics = response.json()["checks"]
+        assert {key: diagnostics[key] for key in ("repository", "docker", "image")} == {
+            key: preflight[key] for key in ("repository", "docker", "image")}
+        assert diagnostics["ollama"] == preflight["model"]
+        assert diagnostics["openai"]["status"] == "blocked"
+        assert "Write access is checked" in diagnostics["publishing"]["detail"]
+        unregistered = client.post("/api/system-diagnostics", json={"repository_id": "unregistered"}).json()["checks"]
+        assert unregistered["repository"]["status"] == "blocked" and unregistered["publishing"]["status"] == "skipped"
+        assert publishing == ["pilot"]
+        assert client.get("/api/runs").json() == []

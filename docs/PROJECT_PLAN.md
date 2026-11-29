@@ -109,6 +109,7 @@ Remaining effort is estimated at **35–55 focused hours to private beta** and *
 - Generated test review: reject trivial assertions, unrelated failures, runner tampering and test-discovery manipulation. Static checks alone cannot fully solve this.
 - Source handling: local allowlist, explicit disclosure review and blocking checks for common credential formats implemented. File-by-file disclosure settings and broader detection remain planned.
 - Budget: one attempt with configurable source context, output tokens and timeout plus reported token usage is implemented; a dollar spend cap remains planned.
+- Show per-attempt changes, verification results, and stop reasons in repair details when the engine records bounded retries. Repository history already links to individual recorded runs.
 
 ### P1 — essential private beta
 

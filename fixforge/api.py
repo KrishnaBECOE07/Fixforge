@@ -22,8 +22,8 @@ from .fixtures import FIXTURES
 from .intelligence import index_repository, read_sources
 from .metrics import model_outcomes
 from .providers import check_ollama_model, check_openai_model, read_github_issue
-from .provenance import assert_source_current, capture_source
-from .publisher import preview_publication, publish_repair
+from .provenance import assert_source_current, capture_source, git_state
+from .publisher import check_publication_access, preview_publication, publish_repair
 from .sandbox import docker_available, resolve_docker_image
 from .store import Store, verify_record
 
@@ -46,14 +46,37 @@ class SourcePreviewInput(IssueInput):
     provider: InferenceProvider | None = None
 
 
-class PreflightInput(BaseModel):
-    provider: InferenceProvider
+class RepositoryInput(BaseModel):
     repository_id: str | None = None
+
+
+class PreflightInput(RepositoryInput):
+    provider: InferenceProvider
+
+
+def check_result(status: str, detail: str, hint: str | None = None) -> dict:
+    return {"status": status, "detail": detail, **({"hint": hint} if hint else {})}
 
 
 def require_test_layout(files: dict[str, str]) -> None:
     if not any(path.startswith("tests/") and path.rsplit("/", 1)[-1].startswith("test_") for path in files):
         raise ValueError("Add a unittest test file under tests/ named test_*.py.")
+
+
+def repository_readiness(repository: Path | None) -> tuple[dict, int | None]:
+    if repository is None:
+        return check_result("blocked", "Select a server-registered repository.",
+                            "Register a checkout in FIXFORGE_REPOSITORIES and restart FixForge."), None
+    count = None
+    try:
+        files = read_sources(repository)
+        count = len(files)
+        require_test_layout(files)
+        return check_result("ready", "Python source and test files are readable. The baseline checks test compatibility."), count
+    except (OSError, UnicodeError):
+        return check_result("blocked", "Could not read the registered Python source as UTF-8."), count
+    except ValueError as exc:
+        return check_result("blocked", str(exc)), count
 
 
 class ReviewInput(BaseModel):
@@ -178,41 +201,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             check_openai_model(settings)
 
+    def model_readiness(provider: InferenceProvider) -> dict:
+        try:
+            check_model(provider)
+        except ValueError as exc:
+            hint = ("Start Ollama with cloud features disabled. Pull the configured model if it is missing."
+                    if provider == "ollama" else "Set the API key and model in .env, or select Ollama for local inference.")
+            return check_result("blocked", str(exc), hint)
+        detail = ("Local Ollama model is available." if provider == "ollama"
+                  else "OpenAI model is accessible. Account credits are checked at inference.")
+        return check_result("ready", detail)
+
+    def docker_readiness() -> dict:
+        if not docker_available():
+            return {"docker": check_result("blocked", "Start the Linux Docker engine before running repository code.",
+                                          "Open Docker Desktop and use its Linux containers engine."),
+                    "image": check_result("skipped", "Start Linux Docker to check the configured image.")}
+        try:
+            resolve_docker_image(settings.image)
+            image = check_result("ready", f"{settings.image} is available locally.")
+        except ValueError as exc:
+            image = check_result("blocked", str(exc), "Pull the configured image from the Docker engine before trying again.")
+        return {"docker": check_result("ready", "Linux Docker engine is running."), "image": image}
+
+    @app.get("/api/repositories")
+    def repositories():
+        rows = []
+        for repository_id, path in (settings.repositories or {}).items():
+            readiness, count = repository_readiness(path)
+            source = None
+            if path.is_dir():
+                try:
+                    state = git_state(path, include_branch=True)
+                    source = {key: state.get(key) for key in ("kind", "branch", "commit", "dirty")}
+                except (ValueError, OSError):
+                    source = None
+            target = (settings.github_targets or {}).get(repository_id)
+            rows.append({"id": repository_id, "source": source, "python_files": count, "readiness": readiness,
+                         "github": {"repo": target.repo, "base": target.base} if target else None})
+        return JSONResponse(rows, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/repair-preflight")
     def repair_preflight(data: PreflightInput):
-        checks = {}
+        repository, _ = repository_readiness((settings.repositories or {}).get(data.repository_id))
+        checks = {"repository": repository, "model": model_readiness(data.provider), **docker_readiness()}
+        return JSONResponse({"checks": checks}, headers={"Cache-Control": "no-store"})
 
-        def record(name: str, status: str, detail: str) -> None:
-            checks[name] = {"status": status, "detail": detail}
-
-        repository = (settings.repositories or {}).get(data.repository_id)
-        if repository is None:
-            record("repository", "blocked", "Select a server-registered repository.")
-        else:
+    @app.post("/api/system-diagnostics")
+    def system_diagnostics(data: RepositoryInput):
+        repository, _ = repository_readiness((settings.repositories or {}).get(data.repository_id))
+        publishing = check_result("skipped", "Select a registered repository to check its GitHub target.")
+        if data.repository_id in (settings.repositories or {}):
             try:
-                require_test_layout(read_sources(repository))
-                record("repository", "ready", "Python source and test files are readable. The baseline checks test compatibility.")
-            except (OSError, UnicodeError):
-                record("repository", "blocked", "Could not read the registered Python source as UTF-8.")
+                check_publication_access(settings, data.repository_id)
+                publishing = check_result("ready", "The configured GitHub base branch is readable. Write access is checked at publication.")
             except ValueError as exc:
-                record("repository", "blocked", str(exc))
-        try:
-            check_model(data.provider)
-            model_detail = ("Local Ollama model is available." if data.provider == "ollama"
-                            else "OpenAI model is accessible. Account credits are checked at inference.")
-            record("model", "ready", model_detail)
-        except ValueError as exc:
-            record("model", "blocked", str(exc))
-        if docker_available():
-            record("docker", "ready", "Linux Docker engine is running.")
-            try:
-                resolve_docker_image(settings.image)
-                record("image", "ready", f"{settings.image} is available locally.")
-            except ValueError as exc:
-                record("image", "blocked", str(exc))
-        else:
-            record("docker", "blocked", "Start the Linux Docker engine before running repository code.")
-            record("image", "skipped", "Start Linux Docker to check the configured image.")
+                publishing = check_result("blocked", str(exc))
+        checks = {"engine": check_result("ready", "The local engine responded."), "repository": repository,
+                  **docker_readiness(), "openai": model_readiness("openai"), "ollama": model_readiness("ollama"),
+                  "publishing": publishing}
         return JSONResponse({"checks": checks}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/fixtures")

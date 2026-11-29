@@ -10,6 +10,8 @@ The workbench runs the original test suite, reproduces the defect with a new reg
 
 Follow the payment sample from issue to approval, see the four verification gates, or inspect the evidence receipts. [Payment repair walkthrough](docs/demo/README.md) · [Verification preview](docs/screenshots/verification-v02.jpg) · [Evidence preview](docs/screenshots/evidence-v02.jpg)
 
+The scheduling pilot also records a real Ollama-generated billing patch that passed Docker verification and reached human review. [Recorded billing repair](examples/pilot/README.md#recorded-billing-repair)
+
 ## Quick start
 
 Clone the repository and open a terminal in the clone. You need Python 3.11+ and Node.js 20.19+ / 22.12+. The curated demo runs locally without an API key, a model, or Docker.
@@ -57,7 +59,8 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 - Downloads: unified `.patch`, full evidence `.json`, and a Markdown review description.
 - Local Git handoff for an approved repair at a clean commit, with the patch and evidence in one ZIP.
 - Explicit publication of an approved repair to GitHub as a draft pull request from the workbench or CLI.
-- The Benchmark Lab shows local AI outcomes by model and regression author, including how many reached review, where runs stopped, p50 and p95 run times, and token totals when recorded. It also links to the published evaluation and offers separate curated challenges.
+- The Benchmark Lab displays the published four-case evaluation alongside separate local AI outcomes and curated challenges. Local results show model and regression author, how many runs reached review, where they stopped, p50 and p95 times, and token totals when recorded.
+- Repositories shows each registered checkout’s Git revision, working tree, Python file count, GitHub mapping, and recorded AI repairs. Settings runs the same preflight checks and verifies read access to the configured GitHub base branch.
 
 ## Try a real repository
 

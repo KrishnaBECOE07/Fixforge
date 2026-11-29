@@ -10,7 +10,7 @@ from .intelligence import read_sources, snapshot
 from .store import digest, now
 
 
-def git_state(root: Path) -> dict:
+def git_state(root: Path, *, include_branch: bool = False) -> dict:
     if not shutil.which("git"):
         return dict(kind="directory", commit=None, dirty=None, git_status_sha256=None)
 
@@ -25,8 +25,12 @@ def git_state(root: Path) -> dict:
         status = git("status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", ".")
         if status.returncode:
             raise ValueError("Could not capture Git checkout state")
-        return dict(kind="git", commit=head.stdout.decode().strip() if head.returncode == 0 else None,
-                    dirty=bool(status.stdout), git_status_sha256=hashlib.sha256(status.stdout).hexdigest())
+        state = dict(kind="git", commit=head.stdout.decode().strip() if head.returncode == 0 else None,
+                     dirty=bool(status.stdout), git_status_sha256=hashlib.sha256(status.stdout).hexdigest())
+        if include_branch:
+            branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+            state["branch"] = branch.stdout.decode("utf-8", errors="replace").strip() if not branch.returncode else None
+        return state
     except (OSError, subprocess.TimeoutExpired):
         raise ValueError("Git source identity could not be checked before the deadline") from None
 

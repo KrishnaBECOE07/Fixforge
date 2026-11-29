@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from fixforge.config import GitHubTarget, Settings
-from fixforge.publisher import publish_repair
+from fixforge.publisher import check_publication_access, publish_repair
 
 
 BASE = "a" * 40
@@ -92,6 +92,16 @@ def publication(tmp_path, monkeypatch):
     monkeypatch.setattr("fixforge.publisher._push_branch", push)
     monkeypatch.setattr("fixforge.publisher.sleep", lambda _: None)
     return settings, run, refs, pulls, calls, state
+
+
+def test_publication_diagnostics_only_reads_the_base_branch(publication):
+    settings, _, refs, pulls, calls, _ = publication
+    check_publication_access(settings, "pilot")
+    assert calls == [("GET", "/git/ref/heads/main")]
+    assert pulls == []
+    refs.clear()
+    with pytest.raises(ValueError, match="base branch is missing or inaccessible"):
+        check_publication_access(settings, "pilot")
 
 
 def test_draft_publication_and_retry_reuse_the_same_pr(publication):

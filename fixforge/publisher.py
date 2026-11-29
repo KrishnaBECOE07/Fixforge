@@ -79,8 +79,8 @@ class GitHubAPI:
                                                      title=title, body=body))
 
 
-def _publication_target(settings: Settings, run: dict) -> GitHubTarget:
-    target = (settings.github_targets or {}).get(run.get("repository_id"))
+def _publication_target(settings: Settings, repository_id: str | None) -> GitHubTarget:
+    target = (settings.github_targets or {}).get(repository_id)
     if target is None:
         raise ValueError("Configure a GitHub publication target for this registered repository")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", settings.github_publish_token):
@@ -88,9 +88,15 @@ def _publication_target(settings: Settings, run: dict) -> GitHubTarget:
     return target
 
 
+def check_publication_access(settings: Settings, repository_id: str) -> None:
+    target = _publication_target(settings, repository_id)
+    if GitHubAPI(target, settings.github_publish_token).branch_sha(target.base) is None:
+        raise ValueError("The configured GitHub base branch is missing or inaccessible.")
+
+
 def preview_publication(settings: Settings, run: dict) -> dict:
     base_commit = approved_base(run)
-    target = _publication_target(settings, run)
+    target = _publication_target(settings, run.get("repository_id"))
     branch = repair_branch(run["id"])
     if target.base == branch or len(base_commit) != 40:
         raise ValueError("GitHub publication requires a separate target branch and a SHA-1 Git base")
@@ -101,7 +107,7 @@ def preview_publication(settings: Settings, run: dict) -> dict:
 
 
 def publish_repair(settings: Settings, run: dict) -> dict:
-    target = _publication_target(settings, run)
+    target = _publication_target(settings, run.get("repository_id"))
     token = settings.github_publish_token
     package, receipt = prepare_handoff(settings, run)
     branch, base, head = receipt["branch"], receipt["base_commit"], receipt["prepared_commit"]
