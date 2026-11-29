@@ -4,11 +4,11 @@
 
 The workbench runs the original test suite, reproduces the defect with a new regression, checks the patch, then restores the original code and confirms the same failure returns. Reviewers can inspect the diff, named test outcomes, and source revision before approving the exact patch. An approved repository repair can then be published as a GitHub draft PR.
 
-[Watch the 76-second demo](docs/demo/fixforge-walkthrough.mp4?raw=true) · [Quick start](#quick-start) · [Four-case evaluation](examples/evaluation/README.md) · [Example draft PR](https://github.com/KrishnaBECOE07/Fixforge/pull/6) · [Architecture](docs/ARCHITECTURE.md)
+[Quick start](#quick-start) · [Four-case evaluation](examples/evaluation/README.md) · [Example draft PR](https://github.com/KrishnaBECOE07/Fixforge/pull/6) · [Architecture](docs/ARCHITECTURE.md)
 
 ![The FixForge repair workbench](docs/screenshots/workbench.jpg)
 
-[Walkthrough notes](docs/demo/README.md) describe the same sequence in text. The [verification preview](docs/screenshots/verification-v02.jpg) shows the four gates and named outcomes, and the [evidence preview](docs/screenshots/evidence-v02.jpg) shows the source and inference receipts.
+The [payment repair walkthrough](docs/demo/README.md) follows the sample from issue to approval. The [verification preview](docs/screenshots/verification-v02.jpg) shows the four gates and named outcomes, and the [evidence preview](docs/screenshots/evidence-v02.jpg) shows the source and inference receipts.
 
 ## Quick start
 
