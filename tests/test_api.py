@@ -99,6 +99,8 @@ def preview_repository(tmp_path):
     source = tmp_path / "checkout"
     source.mkdir()
     (source / "app.py").write_text("value = 1\n")
+    (source / "tests").mkdir()
+    (source / "tests" / "test_app.py").write_text("import unittest\n")
     (source / ".env").write_text("PRIVATE_VALUE=not-in-preview\n")
     issue = {"repository_id": "pilot", "title": "Fix boundary", "body": "Exact values should stay unchanged."}
     return source, issue
@@ -129,12 +131,15 @@ def test_unreviewed_and_stale_source_cannot_be_queued(tmp_path, monkeypatch, pre
     if changed == "github_issue":
         issue["issue_url"] = "https://github.com/a/b/issues/1"
         monkeypatch.setattr("fixforge.api.read_github_issue", lambda url, token, **options: {**github, "issue_url": url})
-    settings = Settings(data_dir=tmp_path / "data", api_key="test-only", repositories={"pilot": source})
+    settings = Settings(data_dir=tmp_path / "data", api_key="test-only", repositories={"pilot": source},
+                        github_targets={"pilot": GitHubTarget("a/b", "main")})
     with TestClient(create_app(settings)) as client:
         response = client.post("/api/source-preview", json=issue)
         assert response.status_code == 200
         preview = response.json()
-        assert preview["input"]["untrusted_repository"] == [{"path": "app.py", "source": "value = 1\n"}]
+        assert {item["path"]: item["source"] for item in preview["input"]["untrusted_repository"]} == {
+            "app.py": "value = 1\n", "tests/test_app.py": "import unittest\n",
+        }
         assert preview["issue_url"] == issue.get("issue_url")
         run = {**issue, "provider": "openai"}
         assert client.post("/api/runs", json=run).status_code == 409
@@ -168,6 +173,8 @@ def test_github_issue_must_match_the_configured_checkout(tmp_path, monkeypatch, 
 def test_worker_rejects_drift_after_queueing_before_docker_or_inference(tmp_path, monkeypatch, preview_repository):
     source, issue = preview_repository
     monkeypatch.setattr("fixforge.api.docker_available", lambda: True)
+    monkeypatch.setattr("fixforge.api.resolve_docker_image", lambda _: ("sha256:" + "a" * 64, "amd64"))
+    monkeypatch.setattr("fixforge.api.check_openai_model", lambda _: None)
     monkeypatch.setattr("fixforge.engine.resolve_docker_image", lambda _: pytest.fail("Worker reached Docker"))
     monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: pytest.fail("Worker reached inference"))
     settings = Settings(data_dir=tmp_path / "data", api_key="test-only", repositories={"pilot": source})
@@ -222,6 +229,7 @@ def test_supplied_regression_requires_valid_source_review(tmp_path, preview_repo
 def test_missing_ollama_model_is_reported_before_queueing(tmp_path, monkeypatch, preview_repository):
     source, issue = preview_repository
     monkeypatch.setattr("fixforge.api.docker_available", lambda: True)
+    monkeypatch.setattr("fixforge.api.resolve_docker_image", lambda _: ("sha256:" + "a" * 64, "amd64"))
 
     def no_model(model):
         raise ValueError("The configured Ollama model is missing.")
@@ -235,3 +243,54 @@ def test_missing_ollama_model_is_reported_before_queueing(tmp_path, monkeypatch,
         assert response.status_code == 409
         assert "Ollama model is missing" in response.json()["detail"]
         assert client.get("/api/runs").json() == []
+
+
+def test_preflight_reports_independent_checks_and_keeps_source_preview_available(tmp_path, monkeypatch, preview_repository):
+    source, issue = preview_repository
+    (source / "tests" / "test_app.py").unlink()
+    monkeypatch.setattr("fixforge.api.docker_available", lambda: False)
+    monkeypatch.setattr("fixforge.api.resolve_docker_image", lambda _: pytest.fail("No running Docker to inspect"))
+    settings = Settings(data_dir=tmp_path / "data", repositories={"pilot": source})
+    with TestClient(create_app(settings)) as client:
+        config = client.get("/api/config").json()
+        assert config["providers"] == {"ollama": {"model": "qwen3:4b", "configured": True},
+                                        "openai": {"model": "gpt-4.1", "configured": False}}
+        response = client.post("/api/repair-preflight", json={"provider": "openai", "repository_id": "pilot"})
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        checks = response.json()["checks"]
+        assert {name: check["status"] for name, check in checks.items()} == {
+            "repository": "blocked", "model": "blocked", "docker": "blocked", "image": "skipped",
+        }
+        assert "test_*.py" in checks["repository"]["detail"]
+        assert "OPENAI_API_KEY" in checks["model"]["detail"]
+        assert client.post("/api/source-preview", json=issue).status_code == 200
+        assert client.get("/api/runs").json() == []
+
+
+def test_preflight_success_cannot_bypass_changed_docker_image(tmp_path, monkeypatch, preview_repository):
+    source, issue = preview_repository
+    monkeypatch.setattr("fixforge.api.check_ollama_model", lambda model: None)
+    monkeypatch.setattr("fixforge.api.docker_available", lambda: True)
+    monkeypatch.setattr("fixforge.api.resolve_docker_image", lambda _: ("sha256:" + "a" * 64, "amd64"))
+    settings = Settings(data_dir=tmp_path / "data", repositories={"pilot": source}, inference_provider="ollama")
+    with TestClient(create_app(settings)) as client:
+        checks = client.post("/api/repair-preflight", json={"provider": "ollama", "repository_id": "pilot"}).json()["checks"]
+        assert all(check["status"] == "ready" for check in checks.values())
+        preview = client.post("/api/source-preview", json=issue).json()
+
+        def missing_image(_):
+            raise ValueError("Sandbox image is unavailable locally.")
+
+        monkeypatch.setattr("fixforge.api.resolve_docker_image", missing_image)
+        response = client.post("/api/runs", json={**issue, "provider": "ollama", "source_review_sha256": preview["sha256"]})
+        assert response.status_code == 409 and "unavailable locally" in response.json()["detail"]
+        assert client.get("/api/runs").json() == []
+
+
+def test_unmapped_github_issue_is_rejected_before_fetching(tmp_path, monkeypatch, preview_repository):
+    source, issue = preview_repository
+    monkeypatch.setattr("fixforge.api.read_github_issue", lambda *a, **kw: pytest.fail("Unmapped issue reached GitHub"))
+    settings = Settings(data_dir=tmp_path / "data", repositories={"pilot": source})
+    with TestClient(create_app(settings)) as client:
+        response = client.post("/api/source-preview", json={**issue, "issue_url": "https://github.com/a/b/issues/1"})
+        assert response.status_code == 422 and "FIXFORGE_GITHUB_TARGETS" in response.json()["detail"]

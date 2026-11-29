@@ -5,6 +5,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 
 from .config import Settings
 from .disclosure import require_review
@@ -113,6 +114,25 @@ def parse_response_proposal(output: str, record: dict, supplied_regression: str 
     except (ValueError, TypeError):
         raise ProviderResponseError("AI response does not satisfy the repair proposal contract", record) from None
     return {**proposal, "_provider": record}
+
+
+def check_openai_model(settings: Settings) -> None:
+    if not settings.api_key.strip():
+        raise ValueError("Configure OPENAI_API_KEY in .env first")
+    if not settings.model.strip():
+        raise ValueError("Configure FIXFORGE_MODEL in .env first")
+    connection = http.client.HTTPSConnection("api.openai.com", timeout=5)
+    try:
+        connection.request("GET", "/v1/models/" + quote(settings.model, safe=""),
+                           headers={"Authorization": f"Bearer {settings.api_key}"})
+        with connection.getresponse() as response:
+            status = response.status
+    except (OSError, http.client.HTTPException, ValueError):
+        raise ValueError("Could not reach OpenAI for the model check.") from None
+    finally:
+        connection.close()
+    if status != 200:
+        raise ValueError(f"OpenAI model check returned HTTP {status}. Check the model and key permissions.")
 
 
 def propose_openai(settings: Settings, disclosure: dict) -> dict:

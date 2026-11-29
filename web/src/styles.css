@@ -564,6 +564,11 @@ main { max-width: var(--page-width); margin-inline: auto; padding: 30px var(--gu
 .repair-summary dt svg { color: var(--accent); }
 .repair-summary dd { margin-top: 4px; font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
 .repair-summary small { display: block; margin-top: 3px; color: var(--muted); font-weight: 400; }
+.gate-summary { padding: 12px 16px; margin-bottom: 15px; }
+.gate-summary h2 { margin-bottom: 9px; font-size: 14px; }
+.gate-summary dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 14px; }
+.gate-summary dt { margin-bottom: 4px; color: var(--text); font-size: 12px; font-weight: 650; }
+.gate-summary .status { max-width: 100%; white-space: normal; }
 .stage-bar {
   display: flex;
   justify-content: space-between;
@@ -928,6 +933,7 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
 .modal-heading { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px; }
 .modal-symbol { width: 42px; height: 42px; }
 .modal h2 { color: var(--ink); font-size: 23px; letter-spacing: -.03em; }
+.ai-repair-modal { width: min(660px, 100%); scroll-padding-bottom: 72px; }
 .mode-switch {
   display: flex;
   gap: 4px;
@@ -1012,13 +1018,37 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
   padding-top: 12px;
   border-top: 1px solid var(--border);
 }
+.ai-repair-modal .modal-actions { position: sticky; bottom: 0; z-index: 1; background: var(--surface); }
 .repair-fields { margin: 0; padding: 0; border: 0; min-width: 0; }
-.or-divider { display: flex; align-items: center; gap: 8px; margin-top: 13px; color: var(--muted); font-size: 11px; }
-.or-divider > span { flex: 1; border-top: 1px solid var(--border); }
-.regression-field, .source-review { margin-top: 12px; color: var(--text); font-size: 13px; }
-.regression-field summary, .source-review summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
-.regression-field summary span { color: var(--muted); font-weight: 400; }
+.repair-fields .field-label { font-size: 12px; letter-spacing: normal; }
+.repair-choice { min-width: 0; margin: 14px 0 0; padding: 0; border: 0; }
+.repair-choice legend { margin-bottom: 6px; padding: 0; color: var(--text); font-size: 12px; font-weight: 700; }
+.repair-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.repair-options label { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); cursor: pointer; }
+.repair-options label:has(:checked) { border-color: var(--accent-line); background: var(--accent-bg); }
+.repair-options input { width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--accent); flex-shrink: 0; }
+.repair-options strong, .repair-options small { display: block; }
+.repair-options strong { font-size: 12px; }
+.repair-options small, .field-help { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.field-help { margin-top: 5px; }
+.provider-model { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; margin-top: 7px; font-size: 12px; overflow-wrap: anywhere; }
+.provider-model > span { color: var(--warning); }
+.repair-readiness { margin-top: 13px; padding: 10px; border: 1px solid var(--border); border-radius: 9px; }
+.readiness-heading { display: flex; align-items: flex-start; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.readiness-heading h3 { font-size: 13px; }
+.readiness-heading p { margin-top: 3px; font-size: 12px; color: var(--muted); }
+.readiness-heading .button { min-height: 32px; font-size: 12px; }
+.readiness-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; gap: 5px; margin: 8px 0 0; padding: 0; list-style: none; }
+.readiness-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 6px; padding: 6px 8px; border-radius: 6px; background: var(--surface-soft); color: var(--muted); font-size: 11px; }
+.readiness-list li > svg { margin-top: 1px; }
+.readiness-list li > span { font-weight: 650; }
+.readiness-list strong { color: var(--text); font-size: 12px; }
+.readiness-list p { margin-top: 3px; color: var(--muted); overflow-wrap: anywhere; }
+.readiness-list .ready { color: var(--success); }
+.readiness-list .blocked { color: var(--danger); }
 .regression-field textarea { font-family: var(--mono); }
+.source-review { margin-top: 12px; color: var(--text); font-size: 13px; }
+.source-review summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
 .source-review > p { margin-bottom: 11px; overflow-wrap: anywhere; }
 .source-review details { margin-top: 7px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-soft); }
 .source-review summary { padding: 8px 10px; }
@@ -1153,6 +1183,7 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
 @media (max-width: 540px) {
   .detail-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; }
   .detail-tabs button { justify-content: flex-start; }
+  .gate-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 440px) {
   .theme-control button { width: 32px; height: 32px; }
@@ -1187,6 +1218,7 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
   .publication-details { grid-template-columns: minmax(0, 1fr); gap: 3px; }
   .publication-details dd:not(:last-child) { margin-bottom: 4px; }
   .review-gate-copy { min-width: min(190px, 100%); }
+  .repair-options, .readiness-list { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }

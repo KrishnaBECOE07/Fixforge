@@ -64,13 +64,13 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 v0.2 supports **small Python repositories using standard-library dependencies and `unittest`**, with 1–200 discovered tests under `tests/test_*.py` (including the generated regression). Use `tests/__init__.py` for portable discovery and package subdirectories. Only Python files are copied; configuration, assets, data and installed dependencies are not copied. Limit: 200 files, 2 MB in total, 64 KB per file.
 
 1. Copy `.env.example` to `.env` if you haven't already created it.
-2. Choose [local Ollama](#run-ollama-locally) or set `OPENAI_API_KEY` and `FIXFORGE_MODEL` for OpenAI.
+2. Use [local Ollama](#run-ollama-locally) for inference without paid API credits. To use OpenAI, set `OPENAI_API_KEY` and `FIXFORGE_MODEL` with a key that can read the configured model and create Responses.
 3. Register a repository path in `FIXFORGE_REPOSITORIES`. The UI accepts registered IDs only.
 4. Start Docker Desktop with the Linux engine, then pull `python:3.11-slim` (or the image configured in `.env`). Tests never pull images automatically.
-5. Restart the FixForge server. Select **New repair → AI repository repair**.
-6. Supply an issue title and reproduction, or a GitHub issue URL. When the checkout has a GitHub target in `FIXFORGE_GITHUB_TARGETS`, FixForge checks that the issue belongs to that repository. The source review links to the issue and shows the text selected for inference.
-7. If you already have a failing test, expand **Supply a regression test** and paste a complete Python `unittest` module. The model proposes the production edits. Leave the field blank to ask the model for both the edits and the test.
-8. Select **Review source** to inspect what the model will receive, including any supplied test. Select **Start local repair** for Ollama or **Send to OpenAI and start** for OpenAI. Changes to the issue, test, checkout, or inference provider require a new review.
+5. Restart the FixForge server. Select **New repair → AI repository repair**, choose a provider and repository, and select **Check readiness**. FixForge checks the Python source and test layout, model access, Linux Docker, and the local test image. The OpenAI check uses [model metadata](https://developers.openai.com/api/reference/resources/models/methods/retrieve). Credits are checked when inference starts.
+6. Enter an issue title, expected behavior, and reproduction steps. To import a GitHub issue, first map your checkout in `FIXFORGE_GITHUB_TARGETS`. FixForge accepts issues from that mapped repository and shows the imported text for review.
+7. Choose **Model-written** to have the model propose the regression and patch. Choose **Operator-supplied** to paste your own Python `unittest` module and have the model propose the production patch.
+8. Select **Review source** to inspect what the model will receive. Once preflight passes, select **Start local repair** for Ollama or **Send to OpenAI and start** for OpenAI. Changes to the issue, test, checkout, or inference provider require a new review.
 
 Example configuration:
 

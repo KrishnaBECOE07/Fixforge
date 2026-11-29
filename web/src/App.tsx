@@ -8,9 +8,10 @@ import { ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Braces,
 import { api } from './api'
 import { active, duration, matchesSource, ModelOutcomes, providerNames, WorkspaceOverview } from './RunAnalytics'
 import type { RunSource } from './RunAnalytics'
+import { isReady, RepairReadiness } from './RepairReadiness'
 import { applyTheme, colorSchemeQuery, readTheme, saveTheme } from './theme'
 import type { Theme } from './theme'
-import type { Change, Check as TestCheck, Config, Fixture, Metrics, Publication,
+import type { Change, Check as TestCheck, Config, Fixture, InferenceProvider, Metrics, Publication, Readiness,
   PublicationPreview, Run, SourcePreview } from './types'
 
 type Page = 'runs' | 'benchmarks' | 'repositories' | 'settings' | 'guide'
@@ -324,9 +325,9 @@ export default function App() {
           </section>
         </>}
         {page === 'repositories' && <><PageHeading title="Repositories" description="Server-registered repositories keep access explicit. FixForge works from bounded copies and never edits your original checkout." /><div className="panel"><div className="panel-heading"><h2>Registered repositories</h2><span className="count-chip">{config?.repositories.length ?? 0}</span></div>{config?.repositories.length ? config.repositories.map(repo => <div className="repo-row" key={repo}><Layers3 size={22} /><div><b>{repo}</b><small>Python AST indexing · unittest · Docker execution</small></div><button className="button secondary" onClick={() => setModal(true)}>New repair<Plus size={14} /></button></div>) : <Empty icon={<Layers3 size={25} />} title="Connect your first Python repository">Register a local path in your server configuration, then restart the engine.</Empty>}</div><div className="setup-panel"><div className="step-badge">01</div><div><h3>Add a repository to .env</h3><p>The browser selects a registered ID. It cannot request arbitrary filesystem paths.</p><pre>{'FIXFORGE_REPOSITORIES={"my-api":"C:/dev/my-api"}'}</pre></div></div><div className="setup-panel"><div className="step-badge">02</div><div><h3>Prepare the execution boundary</h3><p>Start the Linux Docker engine and pull the configured sandbox image. v0.2 supports standard-library Python projects with tests in <code>tests/test_*.py</code>.</p><pre>docker pull python:3.11-slim</pre></div></div><div className="setup-panel"><div className="step-badge">03</div><div><h3>Configure your AI provider</h3><p>{config?.ai_provider === 'ollama'
-          ? <>Start Ollama at <code>127.0.0.1:11434</code> and pull the configured model. Use <code>python -m fixforge doctor</code> to check readiness.</>
-          : <>Set <code>OPENAI_API_KEY</code> and <code>FIXFORGE_MODEL</code> in .env, then restart FixForge.</>}</p></div></div></>}
-        {page === 'settings' && <><PageHeading title="Settings" description="Configuration lives on your machine. Secrets are never entered into or returned by this interface." /><div className="settings-grid"><section className="panel"><div className="panel-heading"><h2>Engine configuration</h2><Terminal size={18} /></div><Setting label="Edition" value="Local-first · v0.2.0" /><Setting label="Model" value={config?.model ?? 'Loading…'} /><Setting label="AI output ceiling" value={config?.limits ? `${config.limits.output_tokens.toLocaleString()} tokens` : '—'} /><Setting label="Provider request timeout" value={config?.limits ? `${config.limits.provider_timeout_seconds} seconds` : '—'} /><Setting label="AI provider" value={config?.ai_configured ? (config.ai_provider === 'ollama' ? 'Ollama · local' : 'OpenAI · API key configured') : 'Not configured'} state={!!config?.ai_configured} /><Setting label="GitHub issue access" value={config?.github_configured ? 'Token configured' : 'Public issues only'} /><Setting label="Repository scope" value="Python / unittest / stdlib" /><Setting label="Registered repositories" value={String(config?.repositories.length ?? 0)} /></section><section className="panel"><div className="panel-heading"><h2>Repair policy</h2><ShieldCheck size={18} /></div>{['Human review required', 'Existing tests preserved', 'Five production files per patch', 'Network disabled for Docker tests', 'No host fallback for AI code', 'No automated pushes or merges'].map(t => <div className="policy-row" key={t}><CheckCircle2 size={15} />{t}</div>)}</section></div><div className="info-callout"><LockKeyhole size={20} /><div><b>Built for a single local operator.</b><p>This version binds to loopback. Multi-user authentication, remote workers, external attestations, and production hardening are roadmap items. Docker limits reduce risk; they are not a guarantee against hostile code.</p></div></div></>}
+          ? <>Use Ollama for local inference without paid API credits. Start it, pull the configured model, and use <strong>Check readiness</strong> in the repair form.</>
+          : <>Ollama is the recommended local option. Start it and pull the configured model. To use OpenAI, set <code>OPENAI_API_KEY</code> and <code>FIXFORGE_MODEL</code> in .env and restart FixForge.</>}</p></div></div></>}
+        {page === 'settings' && <><PageHeading title="Settings" description="Configuration lives on your machine. Secrets are never entered into or returned by this interface." /><div className="settings-grid"><section className="panel"><div className="panel-heading"><h2>Engine configuration</h2><Terminal size={18} /></div><Setting label="Edition" value="Local-first · v0.2.0" /><Setting label="Model" value={config?.model ?? 'Loading…'} /><Setting label="AI output ceiling" value={config?.limits ? `${config.limits.output_tokens.toLocaleString()} tokens` : '—'} /><Setting label="Provider request timeout" value={config?.limits ? `${config.limits.provider_timeout_seconds} seconds` : '—'} /><Setting label="Default provider" value={config ? providerNames[config.ai_provider] : 'Loading…'} /><Setting label="Default provider setup" value={config ? config.ai_configured ? 'Configured' : 'Setup required' : '—'} state={config?.ai_configured} /><Setting label="GitHub issue access" value={config?.github_configured ? 'Token configured' : 'Public issues only'} /><Setting label="Repository scope" value="Python / unittest / stdlib" /><Setting label="Registered repositories" value={String(config?.repositories.length ?? 0)} /></section><section className="panel"><div className="panel-heading"><h2>Repair policy</h2><ShieldCheck size={18} /></div>{['Human review required', 'Existing tests preserved', 'Five production files per patch', 'Network disabled for Docker tests', 'No host fallback for AI code', 'No automated pushes or merges'].map(t => <div className="policy-row" key={t}><CheckCircle2 size={15} />{t}</div>)}</section></div><div className="info-callout"><LockKeyhole size={20} /><div><b>Built for a single local operator.</b><p>This version binds to loopback. Multi-user authentication, remote workers, external attestations, and production hardening are roadmap items. Docker limits reduce risk; they are not a guarantee against hostile code.</p></div></div></>}
         {page === 'guide' && <><PageHeading title="Field guide" description="How FixForge turns an issue into a verified patch." /><div className="guide-grid">{[{icon: <CircleDot />, title: 'Start with a real contract', text: 'Pick a curated demo or provide an issue for a registered repository. State expected behavior and edge cases clearly.'}, {icon: <Braces />, title: 'Locate the cause', text: 'Python AST indexing identifies functions, classes and imports. Lexical relevance ranks source files for a bounded repair plan.'}, {icon: <FlaskConical />, title: 'Prove the bug exists', text: 'The existing suite must pass first. Then the new regression must fail against the original code. Import failures and zero discovered tests cannot pass the gate.'}, {icon: <ShieldCheck />, title: 'Verify the counterfactual', text: 'The identical named test set must pass on a patched copy. Then original production code is restored in a third copy: the same failure signatures must return. Existing tests stay intact.'}, {icon: <Fingerprint />, title: 'Inspect the receipts', text: 'Evidence binds the source revision, issue, explanation, patch, named outcomes and provider receipt. Repository approval checks for source drift. These hashes are local integrity checks, not external signatures.'}, {icon: <GitPullRequest />, title: 'Make the final call', text: 'Read the diff, inspect the logs, then approve or reject the exact patch digest. Export a patch, evidence JSON, or review description. Review the GitHub destination and confirm publication to open a draft for an approved repository repair.'}].map(item => <article className="guide-card" key={item.title}><span>{item.icon}</span><h3>{item.title}</h3><p>{item.text}</p></article>)}</div><button className="button primary" onClick={() => setModal(true)}>Start an investigation<ArrowRight size={15} /></button></>}
       </main>
     </div>
@@ -348,16 +349,29 @@ function NewRepair({fixtures, config, busy, initialRun, onClose, onStart}: {
 }) {
   const [mode, setMode] = useState<'demo' | 'ai'>(initialRun ? 'ai' : 'demo')
   const [fixture, setFixture] = useState('payment-zero')
-  const [repository, setRepository] = useState(initialRun?.repository_id ?? config?.repositories[0] ?? '')
+  const [repositorySelection, setRepository] = useState(initialRun?.repository_id)
+  const [providerSelection, setProvider] = useState<InferenceProvider | undefined>(
+    initialRun?.provider !== 'demo' ? initialRun?.provider : undefined,
+  )
   const [title, setTitle] = useState(initialRun?.title ?? '')
   const [body, setBody] = useState(initialRun?.body ?? '')
   const [url, setUrl] = useState(initialRun?.issue_url ?? '')
   const [regression, setRegression] = useState(initialRun?.supplied_regression ?? '')
+  const [regressionAuthor, setRegressionAuthor] = useState<'model' | 'operator'>(initialRun?.supplied_regression ? 'operator' : 'model')
   const [preview, setPreview] = useState<SourcePreview | null>(null)
   const [previewing, setPreviewing] = useState(false)
+  const [preflight, setPreflight] = useState<{repository: string; provider: InferenceProvider; result: Readiness} | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [preflightError, setPreflightError] = useState('')
   const [error, setError] = useState('')
-  const pending = busy || previewing
-  const inferenceProvider = config?.ai_provider
+  const pending = busy || previewing || checking
+  const repository = repositorySelection ?? config?.repositories[0] ?? ''
+  const inferenceProvider = providerSelection ?? (config?.ai_configured ? config.ai_provider : 'ollama')
+  const providerConfig = config?.providers?.[inferenceProvider]
+  const readiness = preflight?.repository === repository && preflight.provider === inferenceProvider ? preflight.result : null
+  const githubMappings = config?.github_issue_repositories ?? {}
+  const githubRepository = Object.hasOwn(githubMappings, repository) ? githubMappings[repository] : undefined
+  const importing = !!url.trim()
   const dialog = useRef<HTMLDivElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const pendingRef = useRef(false)
@@ -400,44 +414,68 @@ function NewRepair({fixtures, config, busy, initialRun, onClose, onStart}: {
     setMode(next)
     setError('')
   }
+  const clearReadiness = () => {
+    setPreflight(null)
+    setPreflightError('')
+    setError('')
+  }
+  const checkReadiness = async () => {
+    setChecking(true)
+    clearReadiness()
+    try {
+      const result = await api<Readiness>('/repair-preflight', {repository_id: repository || null, provider: inferenceProvider})
+      setPreflight({repository, provider: inferenceProvider, result})
+    } catch (exc) {
+      setPreflightError((exc as Error).message)
+    } finally {
+      setChecking(false)
+    }
+  }
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (pending) return
     setError('')
-    const issue = {repository_id: repository, title, body, issue_url: url.trim(), supplied_regression: regression}
+    const issue = {repository_id: repository, title, body, issue_url: url.trim(),
+      supplied_regression: regressionAuthor === 'operator' ? regression : ''}
     try {
       if (mode === 'demo') {
         await onStart({provider: mode, fixture_id: fixture})
       } else if (preview) {
-        if (!config?.ai_configured) return
+        if (!isReady(readiness)) return
         await onStart({provider: preview.provider, ...issue, source_review_sha256: preview.sha256})
-      } else if (inferenceProvider) {
+      } else {
+        if (importing && !githubRepository) throw new Error('Map the checkout to a GitHub repository or clear the URL and describe the issue manually.')
+        if (!importing && (!title.trim() || !body.trim())) throw new Error('Enter a title, expected behavior, and reproduction details.')
+        if (regressionAuthor === 'operator' && !regression.trim()) throw new Error('Paste your Python unittest module or choose a model-written regression.')
         setPreviewing(true)
-        setPreview(await api<SourcePreview>('/source-preview', {...issue, provider: inferenceProvider}))
+        const nextPreview = await api<SourcePreview>('/source-preview', {...issue, provider: inferenceProvider})
+        setRepository(repository)
+        setProvider(inferenceProvider)
+        setPreview(nextPreview)
       }
     } catch (exc) {
-      setPreview(null)
+      if (preview) setPreflight(null)
       setError((exc as Error).message)
     } finally {
       setPreviewing(false)
     }
   }
-  const disabled = pending || (mode === 'ai' && (!inferenceProvider || !repository || (!!preview && !config?.ai_configured)))
+  const disabled = pending || (mode === 'ai' && (!config || !repository || (!!preview && !isReady(readiness))))
   const action = previewing ? 'Preparing preview…' : busy ? 'Starting…' :
     preview ? (preview.provider === 'ollama' ? 'Start local repair' : 'Send to OpenAI and start') :
     mode === 'ai' ? 'Review source' : 'Start repair'
   return <div className="modal-overlay" onMouseDown={event => {
     if (event.target === event.currentTarget && !pending) onClose()
   }}>
-    <div ref={dialog} className="modal" role="dialog" aria-modal="true" aria-labelledby="repair-title">
+    <div ref={dialog} className={mode === 'ai' ? 'modal ai-repair-modal' : 'modal'} role="dialog" aria-modal="true" aria-labelledby="repair-title">
       <div className="modal-heading">
         <span className="modal-symbol"><GitBranch size={23} /></span>
         <button className="icon-button" aria-label="Close new repair" onClick={onClose} disabled={pending}><X size={19} /></button>
       </div>
       <h2 id="repair-title" ref={heading} tabIndex={-1}>{preview ? 'Review source for inference' : 'Start a new repair'}</h2>
       {!preview && <div className="mode-switch">
-        <button className={mode === 'demo' ? 'selected' : ''} disabled={pending} onClick={() => changeMode('demo')}><Play size={14} />Curated demo</button>
-        <button className={mode === 'ai' ? 'selected' : ''} disabled={pending} onClick={() => changeMode('ai')}><Sparkles size={14} />AI repository repair</button>
+        <button className={mode === 'demo' ? 'selected' : ''} aria-pressed={mode === 'demo'} disabled={pending} onClick={() => changeMode('demo')}><Play size={14} />Curated demo</button>
+        <button className={mode === 'ai' ? 'selected' : ''} aria-pressed={mode === 'ai'} disabled={pending} onClick={() => changeMode('ai')}><Sparkles size={14} />AI repository repair</button>
       </div>}
       <form onSubmit={event => {void submit(event)}}>
         {preview ? <SourceReview preview={preview} /> : mode === 'demo' ? <>
@@ -446,30 +484,51 @@ function NewRepair({fixtures, config, busy, initialRun, onClose, onStart}: {
           <div className="mode-note"><FlaskConical size={16} /><span>Deterministic patch recipes with real Python test execution. No AI calls, credentials, or Docker required.</span></div>
         </> : <fieldset className="repair-fields" disabled={pending}>
           {!config?.repositories.length && <p className="form-warning">Register a repository in .env, then restart FixForge.</p>}
-          <label className="field-label" htmlFor="repository">REGISTERED REPOSITORY</label>
-          <select id="repository" value={repository} onChange={event => setRepository(event.target.value)} required>
+          <fieldset className="repair-choice">
+            <legend>AI provider</legend>
+            <div className="repair-options">
+              <label><input type="radio" name="repair-provider" value="ollama" checked={inferenceProvider === 'ollama'}
+                onChange={() => {setProvider('ollama'); clearReadiness()}} /><span><strong>Ollama · Local</strong><small>Recommended for local inference without paid API credits.</small></span></label>
+              <label><input type="radio" name="repair-provider" value="openai" checked={inferenceProvider === 'openai'}
+                onChange={() => {setProvider('openai'); clearReadiness()}} /><span><strong>OpenAI · Cloud</strong><small>Uses the server’s API key and account credits.</small></span></label>
+            </div>
+            <p className="provider-model"><strong>Server model</strong> <code>{providerConfig?.model || 'Not configured'}</code>
+              {providerConfig && !providerConfig.configured && <span>Setup required</span>}</p>
+          </fieldset>
+          <label className="field-label" htmlFor="repository">Registered repository</label>
+          <select id="repository" value={repository} onChange={event => {setRepository(event.target.value); clearReadiness()}} required>
             <option value="">Select a repository</option>
             {config?.repositories.map(repo => <option key={repo} value={repo}>{repo}</option>)}
           </select>
-          <label className="field-label" htmlFor="issue-url">GITHUB ISSUE URL <span>optional</span></label>
-          <input id="issue-url" type="url" maxLength={1000} placeholder="https://github.com/owner/repo/issues/123" value={url} onChange={event => setUrl(event.target.value)} />
-          <div className="or-divider"><span />or describe the issue<span /></div>
-          <label className="field-label" htmlFor="issue-title">ISSUE TITLE</label>
-          <input id="issue-title" maxLength={250} required={!url.trim()} placeholder="What is broken?" value={title} onChange={event => setTitle(event.target.value)} />
-          <label className="field-label" htmlFor="issue-body">EXPECTED BEHAVIOR & REPRODUCTION</label>
-          <textarea id="issue-body" required={!url.trim()} maxLength={20000} rows={4} placeholder="What happens now? What should happen? Include an example." value={body} onChange={event => setBody(event.target.value)} />
-          <details className="regression-field" open={initialRun?.supplied_regression ? true : undefined}>
-            <summary>Supply a regression test <span>optional</span></summary>
-            <label className="field-label" htmlFor="supplied-regression">PYTHON UNITTEST MODULE</label>
+          <RepairReadiness readiness={readiness} checking={checking} disabled={pending || !config} onCheck={() => {void checkReadiness()}} />
+          <label className="field-label" htmlFor="issue-url">GitHub issue URL <span>optional</span></label>
+          <input id="issue-url" type="url" maxLength={1000} placeholder="https://github.com/owner/repo/issues/123"
+            aria-describedby="github-issue-help" value={url} onChange={event => {setUrl(event.target.value); setError('')}} />
+          <p className="field-help" id="github-issue-help">{githubRepository ? <>Accepts issues from <code>{githubRepository}</code>.{importing && ' FixForge will import the title and description.'}</>
+            : 'GitHub import requires a checkout mapping in FIXFORGE_GITHUB_TARGETS. You can enter the details manually.'}</p>
+          {!importing && <>
+            <label className="field-label" htmlFor="issue-title">Issue title</label>
+            <input id="issue-title" maxLength={250} required placeholder="What is broken?" value={title} onChange={event => setTitle(event.target.value)} />
+            <label className="field-label" htmlFor="issue-body">Expected behavior and reproduction</label>
+            <textarea id="issue-body" required maxLength={20000} rows={4} placeholder="What happens now? What should happen? Include an example." value={body} onChange={event => setBody(event.target.value)} />
+          </>}
+          <fieldset className="repair-choice regression-field">
+            <legend>Regression test</legend>
+            <div className="repair-options">
+              <label><input type="radio" name="regression-author" checked={regressionAuthor === 'model'} onChange={() => setRegressionAuthor('model')} />
+                <span><strong>Model-written</strong><small>The model proposes the failing test and the patch.</small></span></label>
+              <label><input type="radio" name="regression-author" checked={regressionAuthor === 'operator'} onChange={() => setRegressionAuthor('operator')} />
+                <span><strong>Operator-supplied</strong><small>You provide the failing test. The model proposes the patch.</small></span></label>
+            </div>
+            {regressionAuthor === 'operator' && <><label className="field-label" htmlFor="supplied-regression">Python unittest module</label>
             <textarea id="supplied-regression" rows={6} maxLength={8000} spellCheck={false}
               placeholder="Paste a complete unittest module, including imports."
-              value={regression} onChange={event => setRegression(event.target.value)} />
-          </details>
-          <div className="mode-note"><LockKeyhole size={16} /><span>Review the issue and source before inference with {inferenceProvider ? providerNames[inferenceProvider] : 'the configured model'}. Repair tests require Linux Docker.</span></div>
+              required value={regression} onChange={event => setRegression(event.target.value)} /></>}
+          </fieldset>
         </fieldset>}
-        {preview && !config?.ai_configured && <p className="form-warning">
-          Set {preview.provider === 'ollama' ? 'FIXFORGE_OLLAMA_MODEL' : 'OPENAI_API_KEY'} in .env and restart FixForge to continue.
-        </p>}
+        {preview && <RepairReadiness readiness={readiness} checking={checking} disabled={pending} onCheck={() => {void checkReadiness()}} />}
+        {preview && !isReady(readiness) && <p className="field-help">All preflight checks must pass before you can start inference.</p>}
+        {mode === 'ai' && preflightError && <p className="form-warning" role="alert">Preflight unavailable. {preflightError}</p>}
         {error && <p className="form-warning" role="alert">{error}</p>}
         <div className="modal-actions">
           <button type="button" className="button secondary" disabled={pending} onClick={preview ? () => setPreview(null) : onClose}>{preview ? 'Back to issue' : 'Cancel'}</button>
@@ -486,6 +545,7 @@ function SourceReview({preview}: {preview: SourcePreview}) {
   const {issue, supplied_regression: regression, untrusted_repository: files} = preview.input
   return <section className="source-review" aria-label="Data selected for inference">
     <p>{preview.provider === 'ollama' ? 'Local Ollama model' : 'OpenAI model'} <code>{preview.model}</code> will receive this issue and {files.length} Python {files.length === 1 ? 'file' : 'files'}{regression && ', along with the supplied regression test'}.</p>
+    <p className="preview-regression"><strong>Regression author</strong> {regression ? 'Operator-supplied' : 'Model-written'}</p>
     <details open>
       <summary>Issue text</summary>
       <div className="source-issue">
@@ -540,6 +600,7 @@ function RunDetail({run, busy, onBack, onReview, notify, onRetry}: {run: Run; bu
       {complete && <a className="button secondary" href={`/api/runs/${run.id}/export/review`}><ArrowDownToLine size={15} />Review package</a>}
     </div>
     <RepairSummary run={run} />
+    <GateSummary run={run} />
     {run.error && <div className="error-callout" role="alert"><XCircle size={19} /><div><b>Repair stopped</b><p>{run.error}</p></div>
       <button className="button secondary" disabled={busy} onClick={onRetry}>Retry<ArrowRight size={14} /></button></div>}
     {active(run) && <ol className="stage-bar" aria-label="Repair progress">{stages.map(([key, label], i) => {
@@ -798,27 +859,45 @@ const verificationGates = [
   {title: 'Restored-code replay', description: 'Reverting the production patch brings back the same failure.'},
 ]
 
+function gateOutcome(run: Run, index: number) {
+  const check = run.checks[index]
+  if (!check) return {label: active(run) ? 'Pending' : 'No result recorded', tone: '', icon: Circle}
+  const reproduced = index === 1 && run.events.some(event => event.stage === 'patch')
+  const accepted = check.assessment?.accepted ?? (check.passed || reproduced)
+  if (!accepted) return {label: 'Gate failed', tone: 'failed', icon: XCircle}
+  const expected = check.assessment?.expected_failure ?? !check.passed
+  return {label: expected ? 'Failure confirmed' : 'Passed', tone: 'approved', icon: CheckCircle2}
+}
+
+function GateSummary({run}: {run: Run}) {
+  return <section className="panel gate-summary" aria-labelledby="gate-summary-title">
+    <h2 id="gate-summary-title">Verification summary</h2>
+    <dl>{verificationGates.map((gate, index) => {
+      const {label, tone, icon: Icon} = gateOutcome(run, index)
+      return <div key={gate.title}><dt>{gate.title}</dt><dd className={`status ${tone}`}><Icon size={13} aria-hidden="true" />{label}</dd></div>
+    })}</dl>
+  </section>
+}
+
 function TestEvidence({run}: {run: Run}) {
-  const reproduced = run.events.some(event => event.stage === 'patch')
   return <section className="panel test-panel" aria-labelledby="gates-title">
     <div className="panel-heading"><h2 id="gates-title">Verification gates</h2>
       <span className="quiet-label">{run.provider === 'demo' ? 'Local Python' : 'Docker'}</span></div>
     <div className="gate-list">{verificationGates.map((gate, index) => {
       const check = run.checks[index]
       const description = <span className="gate-name"><strong>{gate.title}</strong><small>{gate.description}</small></span>
+      const {label, tone, icon: Icon} = gateOutcome(run, index)
       if (!check) return <div className="gate-row missing" key={gate.title}>
         <Circle size={17} />{description}
-        <span className="status">{active(run) ? 'Pending' : 'No result recorded'}</span>
+        <span className="status">{label}</span>
       </div>
-      const accepted = check.assessment?.accepted ?? (check.passed || (index === 1 && reproduced))
-      const expected = accepted && (check.assessment?.expected_failure ?? !check.passed)
       return <details className="gate-details" key={gate.title}>
         <summary className="gate-row">
-          {accepted ? <CheckCircle2 size={18} className="gate-accepted" /> : <XCircle size={18} className="gate-rejected" />}
+          <Icon size={18} className={tone === 'approved' ? 'gate-accepted' : 'gate-rejected'} aria-hidden="true" />
           {description}
           <span className="gate-meta">{check.report && <span>{check.report.tests} {check.report.tests === 1 ? 'test' : 'tests'}</span>}
             <span>{duration(check.duration_ms)}</span></span>
-          <span className={`status ${accepted ? 'approved' : 'failed'}`}>{expected ? 'Failure confirmed' : accepted ? 'Passed' : 'Gate failed'}</span>
+          <span className={`status ${tone}`}>{label}</span>
           <ChevronDown size={16} className="gate-chevron" aria-hidden="true" />
         </summary>
         <TestLog check={check} />

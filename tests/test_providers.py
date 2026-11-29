@@ -6,7 +6,41 @@ import pytest
 
 from fixforge.config import DEFAULT_OLLAMA_MODEL, Settings
 from fixforge.disclosure import prepare_disclosure
-from fixforge.providers import ProviderTimeoutError, ollama_request, propose, read_github_issue
+from fixforge.providers import ProviderTimeoutError, check_openai_model, ollama_request, propose, read_github_issue
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 404])
+def test_openai_model_check_uses_metadata_without_inference(tmp_path, monkeypatch, status):
+    class ModelResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    class OpenAIConnection:
+        def __init__(self, host, timeout):
+            assert (host, timeout) == ("api.openai.com", 5)
+
+        def request(self, method, path, *, headers):
+            assert method == "GET" and path == "/v1/models/test-model"
+            assert headers == {"Authorization": "Bearer synthetic-key"}
+
+        def getresponse(self):
+            result = ModelResponse()
+            result.status = status
+            return result
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("fixforge.providers.http.client.HTTPSConnection", OpenAIConnection)
+    settings = Settings(data_dir=tmp_path, api_key="synthetic-key", model="test-model")
+    if status == 200:
+        check_openai_model(settings)
+    else:
+        with pytest.raises(ValueError, match=f"HTTP {status}"):
+            check_openai_model(settings)
 
 
 def request_proposal(settings, issue=None, *, provider="openai"):

@@ -88,6 +88,7 @@ def pilot(tmp_path, monkeypatch, request):
         monkeypatch.setattr("fixforge.providers.ollama_request", respond_locally)
     else:
         monkeypatch.setattr("urllib.request.urlopen", respond)
+        monkeypatch.setattr("fixforge.api.check_openai_model", lambda _: None)
 
     def fixed_runner(workspace, trusted_demo, image, label):
         assert trusted_demo is False  # The engine selected the required non-demo boundary.
@@ -99,7 +100,11 @@ def pilot(tmp_path, monkeypatch, request):
         assert docker_available(), "Docker integration needs a running Linux engine"
     else:
         monkeypatch.setattr("fixforge.api.docker_available", lambda: True)
-        monkeypatch.setattr("fixforge.engine.resolve_docker_image", lambda _: ("sha256:" + "a" * 64, "amd64"))
+        def resolve_image(_):
+            return "sha256:" + "a" * 64, "amd64"
+
+        monkeypatch.setattr("fixforge.api.resolve_docker_image", resolve_image)
+        monkeypatch.setattr("fixforge.engine.resolve_docker_image", resolve_image)
         monkeypatch.setattr("fixforge.engine.run_tests", fixed_runner)
     with TestClient(create_app(settings)) as client:
         issue = {"repository_id": "pilot", "title": fixture.title, "body": fixture.body}

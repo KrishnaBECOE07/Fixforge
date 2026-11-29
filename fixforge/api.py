@@ -19,12 +19,12 @@ from .config import ROOT, InferenceProvider, Settings
 from .disclosure import prepare_disclosure, require_review
 from .engine import Engine, review_markdown
 from .fixtures import FIXTURES
-from .intelligence import index_repository
+from .intelligence import index_repository, read_sources
 from .metrics import model_outcomes
-from .providers import check_ollama_model, read_github_issue
+from .providers import check_ollama_model, check_openai_model, read_github_issue
 from .provenance import assert_source_current, capture_source
 from .publisher import preview_publication, publish_repair
-from .sandbox import docker_available
+from .sandbox import docker_available, resolve_docker_image
 from .store import Store, verify_record
 
 
@@ -44,6 +44,16 @@ class RunInput(IssueInput):
 
 class SourcePreviewInput(IssueInput):
     provider: InferenceProvider | None = None
+
+
+class PreflightInput(BaseModel):
+    provider: InferenceProvider
+    repository_id: str | None = None
+
+
+def require_test_layout(files: dict[str, str]) -> None:
+    if not any(path.startswith("tests/") and path.rsplit("/", 1)[-1].startswith("test_") for path in files):
+        raise ValueError("Add a unittest test file under tests/ named test_*.py.")
 
 
 class ReviewInput(BaseModel):
@@ -110,21 +120,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         values = dict(title=data.title.strip(), body=data.body, repo=data.repository_id,
                       number=None, repository_id=data.repository_id, fixture_id=None, tags=["AI repair"])
         if data.issue_url.strip():
+            target = (settings.github_targets or {}).get(data.repository_id)
+            if target is None:
+                raise HTTPException(422, "Map this checkout in FIXFORGE_GITHUB_TARGETS to import a GitHub issue, or enter the issue details manually.")
             try:
-                target = (settings.github_targets or {}).get(data.repository_id)
                 values.update(read_github_issue(data.issue_url.strip(), settings.github_token,
-                                                expected_repo=target.repo if target else None))
+                                                expected_repo=target.repo))
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
         if not values["title"].strip() or not values["body"].strip():
-            raise HTTPException(422, "Provide an issue title and description, or a GitHub issue URL")
+            detail = ("The GitHub issue needs a title and description. Clear the URL and enter the details manually."
+                      if data.issue_url.strip() else "Enter a title and describe the expected behavior and how to reproduce the issue.")
+            raise HTTPException(422, detail)
         if data.supplied_regression.strip():
             values["supplied_regression"] = data.supplied_regression.replace("\r\n", "\n").replace("\r", "\n")
         return repository, values
 
-    def preview_source(repository: Path, values: dict, provider: InferenceProvider) -> dict:
+    def preview_source(repository: Path, values: dict, provider: InferenceProvider, *, require_tests: bool = False) -> dict:
         try:
             files, revision = capture_source(repository)
+            if require_tests:
+                require_test_layout(files)
             index = index_repository(files, values["title"] + " " + values["body"])
             return prepare_disclosure(settings, {**values, "provider": provider}, files, index, revision)
         except (OSError, UnicodeError):
@@ -136,19 +152,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def health():
         return {"status": "ok", "version": __version__}
 
+    def provider_configs() -> dict:
+        return {"ollama": {"model": settings.ollama_model, "configured": bool(settings.ollama_model.strip())},
+                "openai": {"model": settings.model, "configured": bool(settings.model.strip() and settings.api_key.strip())}}
+
     @app.get("/api/config")
     def config():
         provider = settings.inference_provider
+        providers = provider_configs()
         limits = settings.inference_limits(provider)
         return {"version": __version__, "model": settings.model_for(provider), "ai_provider": provider,
-                "ai_configured": bool(settings.ollama_model if provider == "ollama" else settings.api_key),
+                "ai_configured": providers[provider]["configured"], "providers": providers,
                 "repositories": list((settings.repositories or {}).keys()),
+                "github_issue_repositories": {key: target.repo for key, target in (settings.github_targets or {}).items()},
                 "demo_available": True, "github_configured": bool(settings.github_token),
                 "limits": {"context_chars": limits["context_chars"],
                            "output_tokens": limits["output_tokens"],
                            "provider_timeout_seconds": limits["timeout_seconds"],
                            "attempts": 1},
                 "edition": "local-first", "scope": "Python · standard library · unittest"}
+
+    def check_model(provider: InferenceProvider) -> None:
+        if provider == "ollama":
+            check_ollama_model(settings.ollama_model)
+        else:
+            check_openai_model(settings)
+
+    @app.post("/api/repair-preflight")
+    def repair_preflight(data: PreflightInput):
+        checks = {}
+
+        def record(name: str, status: str, detail: str) -> None:
+            checks[name] = {"status": status, "detail": detail}
+
+        repository = (settings.repositories or {}).get(data.repository_id)
+        if repository is None:
+            record("repository", "blocked", "Select a server-registered repository.")
+        else:
+            try:
+                require_test_layout(read_sources(repository))
+                record("repository", "ready", "Python source and test files are readable. The baseline checks test compatibility.")
+            except (OSError, UnicodeError):
+                record("repository", "blocked", "Could not read the registered Python source as UTF-8.")
+            except ValueError as exc:
+                record("repository", "blocked", str(exc))
+        try:
+            check_model(data.provider)
+            model_detail = ("Local Ollama model is available." if data.provider == "ollama"
+                            else "OpenAI model is accessible. Account credits are checked at inference.")
+            record("model", "ready", model_detail)
+        except ValueError as exc:
+            record("model", "blocked", str(exc))
+        if docker_available():
+            record("docker", "ready", "Linux Docker engine is running.")
+            try:
+                resolve_docker_image(settings.image)
+                record("image", "ready", f"{settings.image} is available locally.")
+            except ValueError as exc:
+                record("image", "blocked", str(exc))
+        else:
+            record("docker", "blocked", "Start the Linux Docker engine before running repository code.")
+            record("image", "skipped", "Start Linux Docker to check the configured image.")
+        return JSONResponse({"checks": checks}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/fixtures")
     def fixtures():
@@ -180,20 +245,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             values = {**fixture.public(), "fixture_id": fixture.id}
             values.pop("id")
         else:
-            if data.provider == "openai" and not settings.api_key:
+            if data.provider == "openai" and not settings.api_key.strip():
                 raise HTTPException(409, "Configure OPENAI_API_KEY in .env first")
-            if data.provider == "ollama" and not settings.ollama_model:
+            if data.provider == "ollama" and not settings.ollama_model.strip():
                 raise HTTPException(409, "Configure FIXFORGE_OLLAMA_MODEL in .env first")
             if data.source_review_sha256 is None:
                 raise HTTPException(409, "Review source before starting an AI repair")
             repository, values = resolve_issue(data)
             if not docker_available():
                 raise HTTPException(409, "Start the Linux Docker engine before running repository code")
-            disclosure = preview_source(repository, values, data.provider)
+            disclosure = preview_source(repository, values, data.provider, require_tests=True)
             try:
                 require_review(data.source_review_sha256, disclosure)
-                if data.provider == "ollama":
-                    check_ollama_model(settings.ollama_model)
+                resolve_docker_image(settings.image)
+                check_model(data.provider)
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
             values["source_review_sha256"] = data.source_review_sha256
