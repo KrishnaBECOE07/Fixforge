@@ -12,7 +12,7 @@ export type Run = {
   id: string; title: string; body: string; repo: string; number: number | null; provider: 'demo' | InferenceProvider;
   created_at: string; updated_at: string; status: string; stage: string; error: string | null;
   tags: string[]; fixture_id?: string; repository_id?: string; issue_url?: string; duration_ms?: number;
-  supplied_regression?: string;
+  supplied_regression?: string; reviewed_model?: string;
   events: {seq: number; at: string; stage: string; title: string; detail: string; hash: string}[];
   checks: Check[]; files: Change[]; rationale?: string; plan?: string[]; integrity_valid?: boolean;
   index: {path: string; symbols: {name: string; line: number; kind: string}[]; imports: string[]; lines: number; relevance: number}[];

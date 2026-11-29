@@ -8,7 +8,7 @@ The workbench runs the original test suite, reproduces the defect with a new reg
 
 ![The FixForge repair workbench](docs/screenshots/workbench.jpg)
 
-The [payment repair walkthrough](docs/demo/README.md) follows the sample from issue to approval. The [verification preview](docs/screenshots/verification-v02.jpg) shows the four gates and named outcomes, and the [evidence preview](docs/screenshots/evidence-v02.jpg) shows the source and inference receipts.
+Follow the payment sample from issue to approval, see the four verification gates, or inspect the evidence receipts. [Payment repair walkthrough](docs/demo/README.md) · [Verification preview](docs/screenshots/verification-v02.jpg) · [Evidence preview](docs/screenshots/evidence-v02.jpg)
 
 ## Quick start
 
@@ -34,13 +34,13 @@ cd ..
 
 On macOS/Linux, use `.venv/bin/python` and replace `npm.cmd` with `npm`.
 
-Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)** and select **Try a live demo**. Open **Test evidence** to inspect the four gates, then **Code changes** to review the patch. The API reference is at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)** and select **Run sample repair**. In **Test evidence**, expand a verification gate to see named test results and the raw log. Use **Code changes** to review the patch. The API reference is at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
 
 The app persists run history, test logs, source receipts and patch snapshots in `.fixforge/`. It binds to loopback and supports one local operator. Keep one server process running for each data directory.
 
 ## What works today
 
-- React/TypeScript repair workbench with live run updates, search, activity filters and a review gate.
+- Responsive React/TypeScript workbench with light, dark and system themes, live run updates, and activity filters by run source and status.
 - Python AST indexing: functions, classes, imports, source hashes and lexical relevance ranking.
 - A bounded repair state machine with SQLite history and interrupted-worker recovery.
 - Three curated demo cases running actual Python tests: zero-value payments, empty pagination and whitespace normalization.
@@ -57,7 +57,7 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 - Downloads: unified `.patch`, full evidence `.json`, and a Markdown review description.
 - Local Git handoff for an approved repair at a clean commit, with the patch and evidence in one ZIP.
 - Explicit publication of an approved repair to GitHub as a draft pull request from the workbench or CLI.
-- The Benchmark Lab shows local AI outcomes grouped by model and regression author, including how many reached review, why runs stopped, and p50 and p95 run times. Curated demo counts are separate.
+- The Benchmark Lab shows local AI outcomes by model and regression author, including how many reached review, where runs stopped, p50 and p95 run times, and token totals when recorded. It also links to the published evaluation and offers separate curated challenges.
 
 ## Try a real repository
 
