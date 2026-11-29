@@ -805,8 +805,9 @@ function TestEvidence({run}: {run: Run}) {
       <span className="quiet-label">{run.provider === 'demo' ? 'Local Python' : 'Docker'}</span></div>
     <div className="gate-list">{verificationGates.map((gate, index) => {
       const check = run.checks[index]
+      const description = <span className="gate-name"><strong>{gate.title}</strong><small>{gate.description}</small></span>
       if (!check) return <div className="gate-row missing" key={gate.title}>
-        <Circle size={17} /><div className="gate-name"><h3>{gate.title}</h3><p>{gate.description}</p></div>
+        <Circle size={17} />{description}
         <span className="status">{active(run) ? 'Pending' : 'No result recorded'}</span>
       </div>
       const accepted = check.assessment?.accepted ?? (check.passed || (index === 1 && reproduced))
@@ -814,9 +815,9 @@ function TestEvidence({run}: {run: Run}) {
       return <details className="gate-details" key={gate.title}>
         <summary className="gate-row">
           {accepted ? <CheckCircle2 size={18} className="gate-accepted" /> : <XCircle size={18} className="gate-rejected" />}
-          <div className="gate-name"><h3>{gate.title}</h3><p>{gate.description}</p></div>
-          <div className="gate-meta">{check.report && <span>{check.report.tests} {check.report.tests === 1 ? 'test' : 'tests'}</span>}
-            <span>{duration(check.duration_ms)}</span></div>
+          {description}
+          <span className="gate-meta">{check.report && <span>{check.report.tests} {check.report.tests === 1 ? 'test' : 'tests'}</span>}
+            <span>{duration(check.duration_ms)}</span></span>
           <span className={`status ${accepted ? 'approved' : 'failed'}`}>{expected ? 'Failure confirmed' : accepted ? 'Passed' : 'Gate failed'}</span>
           <ChevronDown size={16} className="gate-chevron" aria-hidden="true" />
         </summary>

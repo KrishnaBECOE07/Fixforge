@@ -85,7 +85,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; }
+body { margin: 0; }
 h1, h2, h3, p, pre, dl, dd { margin: 0; }
 h1, h2, h3 { line-height: 1.16; }
 a { color: var(--accent); }
@@ -696,8 +696,9 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
 .gate-row.missing .status { grid-column: 4; }
 .gate-accepted { color: var(--success); }
 .gate-rejected { color: var(--danger); }
-.gate-name h3 { font-size: 14px; font-weight: 650; }
-.gate-name p { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.gate-name strong, .gate-name small { display: block; }
+.gate-name strong { font-size: 14px; font-weight: 650; line-height: 1.16; }
+.gate-name small { margin-top: 3px; color: var(--muted); font-size: 12px; }
 .gate-meta { display: flex; gap: 9px; font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .gate-details[open] .gate-chevron { transform: rotate(180deg); }
 .assessment-note, .named-tests, .test-log { margin: 0 18px 16px; border-radius: 8px; }
@@ -1140,7 +1141,7 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
   .settings-grid, .investigation-aside { grid-template-columns: minmax(0, 1fr); }
   .detail-heading { flex-direction: column; align-items: flex-start; gap: 10px; }
   .repair-summary > div { padding-inline: 10px; }
-  .detail-tabs { gap: 4px; }
+  .detail-tabs { flex-wrap: wrap; gap: 4px; }
   .detail-tabs button { gap: 4px; padding-inline: 6px; font-size: 12px; }
   .stage { font-size: 11px; }
   .diff-layout { grid-template-columns: minmax(0, 1fr); }
@@ -1148,6 +1149,10 @@ summary.gate-row:focus-visible { outline-offset: -3px; }
   .receipt-grid { grid-template-columns: minmax(0, 1fr); }
   .evaluation-link { flex-wrap: wrap; }
   .toast { bottom: calc(65px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 540px) {
+  .detail-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; }
+  .detail-tabs button { justify-content: flex-start; }
 }
 @media (max-width: 440px) {
   .theme-control button { width: 32px; height: 32px; }
