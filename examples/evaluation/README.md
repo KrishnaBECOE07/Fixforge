@@ -30,6 +30,19 @@ The first trial exposed collateral edits from full-file responses. Exact replace
 
 The independent verification runs used image `sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535`. The two resolved runs were `5b764cfe3fc0` and `c56a8df045c9`. Each passed the four workbench gates before independent verification.
 
+## Operator-regression repeat on 29 November 2026
+
+The same four cases ran again with `qwen3:4b`, exact text replacements, operator-supplied regressions, one model attempt per issue, and the same Docker image. The repeat reached review on **2 of 4** cases, and those two patches passed independent tests. This is a repeat of the original operator-regression trial on its existing cases.
+
+| Case | Run ID | Outcome | Run time | Model tokens |
+|---|---|---|---:|---:|
+| `shipment_count` | `a6c4f39233d1` | Passed independent tests | 24.1 s | 925 |
+| `restock_queue` | `940330467b48` | Stopped at patch verification | 13.6 s | 990 |
+| `normalize_zone` | `52d29933285e` | Stopped at patch verification | 19.0 s | 1,015 |
+| `next_departure` | `82fdd748c338` | Passed independent tests | 18.4 s | 977 |
+
+The scheduling pilot’s published billing repair is a separate workbench example and does not contribute to these four-case totals. [Scheduling pilot](../pilot/README.md#recorded-billing-repair)
+
 ## Reproduce the evaluation
 
 Install the dependencies in `requirements.lock`, start the Linux Docker engine and pre-pull `python:3.11-slim`. Start [local Ollama](../../README.md#run-ollama-locally) with `qwen3:4b` available. From the FixForge root, run this in the project’s Python environment.

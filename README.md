@@ -4,11 +4,24 @@
 
 The workbench runs the original test suite, reproduces the defect with a new regression, checks the patch, then restores the original code and confirms the same failure returns. Reviewers can inspect the diff, named test outcomes, and source revision before approving the exact patch. An approved repository repair can then be published as a GitHub draft PR.
 
-[Quick start](#quick-start) · [Four-case evaluation](examples/evaluation/README.md) · [Example draft PR](https://github.com/KrishnaBECOE07/Fixforge/pull/6) · [Architecture](docs/ARCHITECTURE.md)
+[Quick start](#quick-start) · [Workbench preview](#workbench-preview) · [Four-case evaluation](examples/evaluation/README.md) · [Published billing repair](https://github.com/KrishnaBECOE07/Fixforge/pull/12) · [Architecture](docs/ARCHITECTURE.md)
 
-![The FixForge repair workbench](docs/screenshots/workbench.jpg)
+## Workbench preview
 
-The [payment repair walkthrough](docs/demo/README.md) follows the sample from issue to approval. The [verification preview](docs/screenshots/verification-v02.jpg) shows the four gates and named outcomes, and the [evidence preview](docs/screenshots/evidence-v02.jpg) shows the source and inference receipts.
+These screenshots show the redesigned workbench in [draft PR #11](https://github.com/KrishnaBECOE07/Fixforge/pull/11). The quick start below follows the interface on `main`.
+
+![FixForge workbench in light mode with curated repair activity](docs/screenshots/readme/workbench-light.jpg)
+
+[Dark mode with AI repair activity](docs/screenshots/readme/workbench-dark.jpg) · [Benchmark Lab](docs/screenshots/readme/benchmark-lab.jpg) · [System diagnostics](docs/screenshots/readme/system-diagnostics.jpg)
+
+<details>
+<summary>See the verified billing repair and its GitHub draft</summary>
+
+![Verified billing patch with four accepted Docker gates, human approval, and the published draft PR](docs/screenshots/readme/published-billing-repair.jpg)
+
+</details>
+
+The scheduling pilot records a real Ollama-generated patch that passed all four Docker gates, received human approval, and was published as draft PR #12. The evaluation documents a separate repeat on the same four defects, with two repairs passing independent tests. [Billing repair record](examples/pilot/README.md#recorded-billing-repair) · [Evaluation repeat](examples/evaluation/README.md#operator-regression-repeat-on-29-november-2026) · [Payment repair walkthrough](docs/demo/README.md)
 
 ## Quick start
 
