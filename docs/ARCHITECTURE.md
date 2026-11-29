@@ -59,14 +59,16 @@ Run creation, record updates and review decisions use transactions. Review uses 
 | `sandbox.py` | Fixed commands, bounded logs/time and restricted Docker invocation |
 | `harness.py` | unittest discovery and structured result report |
 | `store.py` | SQLite transactions, event hashes, evidence validation, review decisions and recovery |
-| `fixtures.py` | Three complete defect/original/fix/test recipes |
+| `fixtures.py` | Three verified repair fixtures and one incorrect-patch challenge |
 | `web/src` | React workbench, investigation, diff, logs, evidence, setup and benchmark views |
 
 ## Repository handling
 
 The backend configuration maps short IDs to reviewed local paths. A browser cannot supply a raw path. A snapshot includes non-hidden `.py` files only, excluding dependency/build and metadata directories, symlinks and junctions. Hard caps: 200 files, 64 KB per file, 2 MB total. Source content is never imported into the control plane.
 
-Indexing uses Python `ast` and lexical term overlap. Ranked context is limited to 20 files and the selected provider's source budget. The model is asked for complete replacement contents for at most five existing production files and one new unittest module.
+The repository inventory returns checkout metadata and readiness for registered IDs. The repair form and Settings reuse checks for Python source and test layout, model access, Linux Docker, and the local test image. Settings can also check read access to the configured GitHub base branch.
+
+Indexing uses Python `ast` and lexical term overlap. Ranked context is limited to 20 files and the selected provider's source budget. OpenAI proposes full-file edits and Ollama proposes exact text replacements. A proposal can change at most five existing production files. With a model-written regression, it also proposes one new `unittest` module.
 
 `POST /api/source-preview` resolves the issue and returns the selected source, issue text and optional operator-supplied regression locally with `Cache-Control: no-store`. The review digest binds the provider, model, repository ID, snapshot identity, and input sent for inference. Run submission recomputes the digest, and the worker checks it again against its own snapshot before executing tests. The inference receipt records the digest and file paths under the existing provider record hash. With a supplied regression, the provider must return production edits only. The worker uses the reviewed test under its ordinary patch policy and four verification gates.
 
@@ -82,7 +84,7 @@ Approval checks the current run state, submitted patch digest and record integri
 
 The local `handoff` command additionally binds the approval to the verified commit. It checks that the clean base tree contains the Python files used in verification and that each committed blob matches the captured source. It assembles one child commit in a temporary bare repository, preserving existing file modes and LF or CRLF line endings on modified files. It checks the changed paths, revalidates source freshness, and atomically writes a ZIP containing the incremental Git bundle and review evidence. The commit uses the approval timestamp so it can be reproduced for the same run.
 
-The workbench and `publish` command use the same GitHub publisher. The workbench first previews the repository, base branch and commit, repair branch, and approved digests without contacting GitHub. The confirmation is bound to the displayed details and the approval record. The publisher imports the prepared bundle in a temporary repository and only creates a new remote repair ref or reuses the exact prepared commit already present. It rechecks the remote base before draft creation and verifies the returned GitHub base SHA. Retries look up the same head branch and evidence marker, including after ambiguous network failures. The PR contains digests and a link to the matching GitHub issue when available.
+The workbench and `publish` command use the same GitHub publisher. The workbench first previews the repository, base branch and commit, repair branch, and approved digests without contacting GitHub. The confirmation is bound to the displayed details and the approval record. The publisher imports the prepared bundle in a temporary repository and only creates a new remote repair ref or reuses the exact prepared commit already present. It rechecks the remote base before draft creation and verifies the returned GitHub base SHA. Retries look up the same head branch and evidence marker, including after ambiguous network failures. The PR contains digests and a link to the matching GitHub issue when available. On success, the run stores the confirmed GitHub URL and publication state alongside its sealed evidence.
 
 Evidence v2 also binds issue metadata, root-cause explanation, source revision and the provider usage/limits receipt. Legacy v1 records remain inspectable; real-repository v1 approvals require a new run.
 

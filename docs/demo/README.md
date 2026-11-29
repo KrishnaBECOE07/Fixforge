@@ -12,4 +12,4 @@ This walkthrough follows a run of the built-in payment fixture using the workben
 | Replay the failure | Restoring the original production code reproduces the same two failures. |
 | Approve the patch | The reviewer inspects the evidence and approves the exact patch. FixForge saves the decision with the patch digest. |
 
-Run the same payment case with the [quick start](../../README.md#quick-start). The [evaluation report](../../examples/evaluation/README.md) gives the live-model commands and case results. The [billing pilot draft](https://github.com/KrishnaBECOE07/Fixforge/pull/6) shows how an approved repository repair appears on GitHub.
+Run the same payment case with the [quick start](../../README.md#quick-start). The [evaluation report](../../examples/evaluation/README.md) gives the live-model commands and case results. The [published billing draft](https://github.com/KrishnaBECOE07/Fixforge/pull/12) shows how an approved repository repair appears on GitHub.

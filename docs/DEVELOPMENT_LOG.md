@@ -1,5 +1,11 @@
 # Development log
 
+## 29 November 2026 — workbench preview, evaluation repeat, and published billing repair
+
+- Opened [draft PR #11](https://github.com/KrishnaBECOE07/Fixforge/pull/11) for the responsive workbench, theme controls, AI preflight, repository history, system diagnostics, and clearer repair evidence. The new curated challenge stops an intentionally incorrect patch at verification.
+- Local Qwen3 4B proposed a billing fix using an operator-supplied regression. Run `21d70454172f` passed all four Docker gates and received human approval before publication as [draft PR #12](https://github.com/KrishnaBECOE07/Fixforge/pull/12) against the scheduling-pilot branch.
+- The [independent evaluation repeat](../examples/evaluation/README.md#operator-regression-repeat-on-29-november-2026) used the same four defects and recorded two repairs passing independent tests. The workbench displays local runs separately from the published results.
+
 ## 28 November 2026 — portfolio quick start and independent repair evaluation
 
 - The Windows quick start now rebuilds the frontend from the current checkout and installs Python or Node dependencies when their lockfile changes. Launched a fresh GitHub clone in Windows PowerShell, built the UI, and completed the browser demo through all four test gates and patch approval. The demo used the local trusted fixture runner.
