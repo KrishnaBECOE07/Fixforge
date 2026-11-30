@@ -50,11 +50,18 @@ class Settings:
     max_context_chars: int = 90_000
     max_output_tokens: int = 10_000
     provider_timeout_seconds: int = 90
-    inference_provider: InferenceProvider = "openai"
+    inference_provider: InferenceProvider = "ollama"
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     ollama_timeout_seconds: int = 300
     github_targets: dict[str, GitHubTarget] | None = None
     github_publish_token: str = field(default="", repr=False)
+    max_concurrent_jobs: int = 1
+    queue_capacity: int = 4
+    repair_attempts: int = 3
+    patch_format: Literal["provider_default", "unified_diff"] = "provider_default"
+    openai_budget_microusd: int = 0
+    openai_input_microusd_per_million: int = 0
+    openai_output_microusd_per_million: int = 0
 
     def __post_init__(self) -> None:
         if self.inference_provider not in {"openai", "ollama"}:
@@ -62,10 +69,23 @@ class Settings:
         for name, low, high in (("max_context_chars", 1000, 120_000),
                                 ("max_output_tokens", 256, 16_000),
                                 ("provider_timeout_seconds", 5, 120),
-                                ("ollama_timeout_seconds", 5, 600)):
+                                ("ollama_timeout_seconds", 5, 600),
+                                ("max_concurrent_jobs", 1, 8),
+                                ("queue_capacity", self.max_concurrent_jobs, 100),
+                                ("repair_attempts", 2, 3),
+                                ("openai_budget_microusd", 0, 1_000_000_000_000),
+                                ("openai_input_microusd_per_million", 0, 1_000_000_000),
+                                ("openai_output_microusd_per_million", 0, 1_000_000_000)):
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name} must be an integer between {low} and {high}")
+        if self.patch_format not in {"provider_default", "unified_diff"}:
+            raise ValueError("FIXFORGE_PATCH_FORMAT must be provider_default or unified_diff")
+
+    def require_openai_budget(self) -> None:
+        if not (self.openai_budget_microusd and self.openai_input_microusd_per_million
+                and self.openai_output_microusd_per_million):
+            raise ValueError("Configure the OpenAI workspace budget and both model rates before using cloud inference.")
 
     def model_for(self, provider: InferenceProvider) -> str:
         return self.ollama_model if provider == "ollama" else self.model
@@ -100,9 +120,16 @@ class Settings:
             max_context_chars=int(os.getenv("FIXFORGE_MAX_CONTEXT_CHARS", "90000")),
             max_output_tokens=int(os.getenv("FIXFORGE_MAX_OUTPUT_TOKENS", "10000")),
             provider_timeout_seconds=int(os.getenv("FIXFORGE_PROVIDER_TIMEOUT_SECONDS", "90")),
-            inference_provider=os.getenv("FIXFORGE_INFERENCE_PROVIDER", "openai"),
+            inference_provider=os.getenv("FIXFORGE_INFERENCE_PROVIDER", "ollama"),
             ollama_model=os.getenv("FIXFORGE_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
             ollama_timeout_seconds=int(os.getenv("FIXFORGE_OLLAMA_TIMEOUT_SECONDS", "300")),
             github_targets={key: GitHubTarget(**target) for key, target in targets.items()},
             github_publish_token=os.getenv("FIXFORGE_GITHUB_PUBLISH_TOKEN", ""),
+            max_concurrent_jobs=int(os.getenv("FIXFORGE_MAX_CONCURRENT_JOBS", "1")),
+            queue_capacity=int(os.getenv("FIXFORGE_QUEUE_CAPACITY", "4")),
+            repair_attempts=int(os.getenv("FIXFORGE_REPAIR_ATTEMPTS", "3")),
+            patch_format=os.getenv("FIXFORGE_PATCH_FORMAT", "provider_default"),
+            openai_budget_microusd=int(os.getenv("FIXFORGE_OPENAI_BUDGET_MICROUSD", "0")),
+            openai_input_microusd_per_million=int(os.getenv("FIXFORGE_OPENAI_INPUT_MICROUSD_PER_MILLION", "0")),
+            openai_output_microusd_per_million=int(os.getenv("FIXFORGE_OPENAI_OUTPUT_MICROUSD_PER_MILLION", "0")),
         )

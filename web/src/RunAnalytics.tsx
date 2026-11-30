@@ -5,7 +5,7 @@ import type { InferenceProvider, ModelOutcome, Run } from './types'
 
 export type RunSource = 'all' | 'demo' | 'ai'
 
-export const active = (run: Run) => run.status === 'queued' || run.status === 'running'
+export const active = (run: Run) => ['queued', 'running', 'cancelling'].includes(run.status)
 export const providerNames: Record<InferenceProvider, string> = {openai: 'OpenAI', ollama: 'Ollama'}
 export const duration = (ms?: number | null) => ms == null ? '—' : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`
 

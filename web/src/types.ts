@@ -8,12 +8,17 @@ export type Check = {
 }
 export type Change = {path: string; before: string; after: string; diff: string; kind: string; additions: number; deletions: number}
 export type InferenceProvider = 'openai' | 'ollama'
+type AttemptReceipt = {model: string; model_version?: string | null; prompt_version?: string;
+  duration_ms?: number | null; stop_reason?: string}
 export type Run = {
   id: string; title: string; body: string; repo: string; number: number | null; provider: 'demo' | InferenceProvider;
   created_at: string; updated_at: string; status: string; stage: string; error: string | null;
   tags: string[]; fixture_id?: string; repository_id?: string; issue_url?: string; duration_ms?: number;
   expected_outcome?: 'verified' | 'blocked'; publication?: Publication;
   supplied_regression?: string; reviewed_model?: string;
+  job_attempt?: number; retry_at?: string | null;
+  repair_attempts?: {number: number; job_attempt: number; verification: string; error?: string | null;
+    patch_sha256?: string | null; provider?: AttemptReceipt | null; checks?: Check[]}[];
   events: {seq: number; at: string; stage: string; title: string; detail: string; hash: string}[];
   checks: Check[]; files: Change[]; rationale?: string; plan?: string[]; integrity_valid?: boolean;
   index: {path: string; symbols: {name: string; line: number; kind: string}[]; imports: string[]; lines: number; relevance: number}[];
@@ -31,6 +36,7 @@ export type Run = {
 }
 export type SourcePreview = {
   provider: InferenceProvider; model: string; sha256: string; issue_url?: string | null;
+  repair_policy?: {attempts_per_execution: number};
   input: {issue: {title: string; body: string}; supplied_regression?: string;
     untrusted_repository: {path: string; source: string}[]};
 }

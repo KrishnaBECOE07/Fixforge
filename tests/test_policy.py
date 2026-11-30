@@ -52,7 +52,32 @@ def test_snapshot_copies_only_bounded_python_source(tmp_path):
     assert list(copied) == ["app.py"]
     assert not (target / ".env").exists()
     indexed = index_repository(copied, "payment crashes")
-    assert indexed[0]["symbols"] == [{"name": "payment", "line": 1, "kind": "function"}]
+    assert [(row["name"], row["line"], row["kind"]) for row in indexed[0]["symbols"]] == [
+        ("payment", 1, "function")
+    ]
+
+
+def test_revision_index_ranks_callers_and_maps_imports_and_tests():
+    files = {
+        "billing/api.py": "from .totals import Invoice\n\ndef send():\n    return Invoice.calculate_invoice()\n",
+        "billing/totals.py": "class Invoice:\n    def calculate_invoice(self):\n        return self.total()\n"
+                             "    def total(self):\n        return 0\n",
+        "tests/test_invoice.py": "from billing.totals import Invoice as Bill\n"
+                                 "def test_total():\n    Bill.calculate_invoice()\n",
+        "misc.py": "def noise():\n    return 1\n",
+    }
+    result = index_repository(files, "Fix calculate_invoice", revision_key="revision-a")
+    assert result[0]["path"] == "billing/totals.py"
+    by_path = {row["path"]: row for row in result}
+    assert by_path["billing/api.py"]["dependencies"] == ["billing/totals.py"]
+    symbol = result[0]["symbols"][1]
+    assert symbol["kind"] == "method" and symbol["qualified_name"] == "Invoice.calculate_invoice"
+    assert symbol["calls"] == [{"path": "billing/totals.py", "symbol": "Invoice.total"}]
+    assert symbol["tests"] == [{"path": "tests/test_invoice.py", "symbol": "test_total"}]
+    assert index_repository(files, "noise", revision_key="revision-a")[0]["path"] == "misc.py"
+    files["misc.py"] = "def different():\n    return 2\n"
+    newer = index_repository(files, "different", revision_key="revision-b")
+    assert newer[0]["symbols"][0]["name"] == "different"
 
 
 def test_no_tests_is_never_a_passing_check(tmp_path):

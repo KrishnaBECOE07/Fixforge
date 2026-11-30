@@ -3,10 +3,25 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+ACTIVE_STATUSES = {"queued", "running", "cancelling"}
+LEASE_SECONDS = 30
+MAX_JOB_ATTEMPTS = 3
+lease_context: ContextVar[tuple[str, str] | None] = ContextVar("job_lease", default=None)
+
+
+class JobStopped(Exception):
+    """The worker is no longer authorized to continue this run."""
+
+
+class QueueFull(ValueError):
+    pass
 
 
 def now() -> str:
@@ -41,21 +56,59 @@ class Store:
                     id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                     status TEXT NOT NULL, data TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS cloud_reservations (
+                    id TEXT PRIMARY KEY, cost_microusd INTEGER NOT NULL
+                );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+            for name, kind in (("idempotency_key", "TEXT"), ("request_sha256", "TEXT"),
+                               ("available_at", "REAL NOT NULL DEFAULT 0"), ("lease", "TEXT"),
+                               ("heartbeat_at", "REAL"), ("lease_until", "REAL"),
+                               ("job_attempts", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE runs ADD COLUMN {name} {kind}")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS runs_idempotency ON runs(idempotency_key)")
+            db.execute("CREATE INDEX IF NOT EXISTS runs_dispatch ON runs(status, available_at, created_at)")
 
     def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=20)
         db.row_factory = sqlite3.Row
         return db
 
-    def create(self, **data: Any) -> dict:
+    def existing_submission(self, key: str | None, request_sha256: str) -> dict | None:
+        with self.connect() as db:
+            return self._existing(db, key, request_sha256)
+
+    @staticmethod
+    def _existing(db: sqlite3.Connection, key: str | None, request_sha256: str | None) -> dict | None:
+        if key is None:
+            return None
+        row = db.execute("SELECT data, request_sha256 FROM runs WHERE idempotency_key=?", (key,)).fetchone()
+        if row is None:
+            return None
+        if row["request_sha256"] != request_sha256:
+            raise ValueError("Idempotency-Key was already used for a different repair")
+        return json.loads(row["data"])
+
+    def create(self, *, idempotency_key: str | None = None, request_sha256: str | None = None,
+               capacity: int | None = None, **data: Any) -> dict:
         stamp = now()
         run = dict(id=uuid.uuid4().hex[:12], created_at=stamp, updated_at=stamp,
                    status="queued", stage="queued", events=[], checks=[], files=[],
                    index=[], evidence=None, decision=None, error=None, **data)
         with self.connect() as db:
-            db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)",
-                       (run["id"], stamp, stamp, run["status"], canonical(run)))
+            db.execute("BEGIN IMMEDIATE")
+            existing = self._existing(db, idempotency_key, request_sha256)
+            if existing is not None:
+                return existing
+            if capacity is not None and db.execute(
+                "SELECT count(*) FROM runs WHERE status IN ('queued','running','cancelling')"
+            ).fetchone()[0] >= capacity:
+                raise QueueFull("The local queue is full. Wait for a run to finish.")
+            db.execute("""INSERT INTO runs (id, created_at, updated_at, status, data, idempotency_key, request_sha256)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                       (run["id"], stamp, stamp, run["status"], canonical(run), idempotency_key, request_sha256))
         return run
 
     def get(self, run_id: str) -> dict:
@@ -70,24 +123,166 @@ class Store:
             rows = db.execute("SELECT data FROM runs ORDER BY created_at DESC").fetchall()
         return [json.loads(row["data"]) for row in rows]
 
-    def update(self, run_id: str, **changes: Any) -> dict:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()
-            if row is None:
-                raise KeyError(run_id)
-            run = json.loads(row["data"])
-            run.update(changes, updated_at=now())
-            db.execute("UPDATE runs SET updated_at=?, status=?, data=? WHERE id=?",
-                       (run["updated_at"], run["status"], canonical(run), run_id))
+    @staticmethod
+    def _row(db: sqlite3.Connection, run_id: str) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        return row
+
+    @staticmethod
+    def _write(db: sqlite3.Connection, run: dict, **changes: Any) -> dict:
+        run.update(changes, updated_at=now())
+        db.execute("UPDATE runs SET updated_at=?, status=?, data=? WHERE id=?",
+                   (run["updated_at"], run["status"], canonical(run), run["id"]))
         return run
 
-    def event(self, run_id: str, stage: str, title: str, detail: str, **changes: Any) -> dict:
-        run = self.get(run_id)
-        event = dict(seq=len(run["events"]) + 1, at=now(), stage=stage, title=title,
-                     detail=detail, previous=run["events"][-1]["hash"] if run["events"] else "0" * 64)
+    @staticmethod
+    def _event(db: sqlite3.Connection, run: dict, stage: str, title: str, detail: str, **changes: Any) -> dict:
+        events = run["events"]
+        event = dict(seq=len(events) + 1, at=now(), stage=stage, title=title,
+                     detail=detail, previous=events[-1]["hash"] if events else "0" * 64)
         event["hash"] = digest(event)
-        return self.update(run_id, events=[*run["events"], event], stage=stage, **changes)
+        return Store._write(db, run, events=[*events, event], stage=stage, **changes)
+
+    @staticmethod
+    def _owned(row: sqlite3.Row, *, allow_cancelling: bool = False) -> None:
+        lease = lease_context.get()
+        if lease is not None and (lease != (row["id"], row["lease"])
+                                  or row["lease_until"] is None or row["lease_until"] <= time.time()
+                                  or row["status"] not in ({"running", "cancelling"} if allow_cancelling else {"running"})):
+            raise JobStopped()
+
+    def checkpoint(self, run_id: str) -> None:
+        with self.connect() as db:
+            self._owned(self._row(db, run_id))
+
+    def update(self, run_id: str, *, allow_cancelling: bool = False, **changes: Any) -> dict:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._row(db, run_id)
+            self._owned(row, allow_cancelling=allow_cancelling)
+            return self._write(db, json.loads(row["data"]), **changes)
+
+    def event(self, run_id: str, stage: str, title: str, detail: str, **changes: Any) -> dict:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._row(db, run_id)
+            self._owned(row)
+            return self._event(db, json.loads(row["data"]), stage, title, detail, **changes)
+
+    def dispatchable(self, run_id: str | None = None) -> list[str]:
+        stamp = time.time()
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT id FROM runs WHERE (? IS NULL OR id=?) AND
+                    ((status='queued' AND available_at<=?) OR
+                     (status IN ('running','cancelling') AND coalesce(lease_until, 0)<=?))
+                ORDER BY status='queued', created_at, id
+            """, (run_id, run_id, stamp, stamp)).fetchall()
+        return [row["id"] for row in rows]
+
+    def claim(self, run_id: str, max_concurrent: int) -> str | None:
+        """The caller holds the local execution lock for this run."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._row(db, run_id)
+            run, stamp = json.loads(row["data"]), time.time()
+            if row["status"] in {"running", "cancelling"} and (row["lease_until"] or 0) <= stamp:
+                self._release(db, row["id"])
+                if row["status"] == "cancelling":
+                    self._mark_cancelled(db, run)
+                else:
+                    self._requeue(db, row, run, "The worker lease expired before the repair finished.", interrupted=True)
+                return None
+            if row["status"] != "queued" or row["available_at"] > stamp:
+                return None
+            if db.execute("SELECT count(*) FROM runs WHERE status IN ('running','cancelling')").fetchone()[0] >= max_concurrent:
+                return None
+            token, attempt = uuid.uuid4().hex, row["job_attempts"] + 1
+            db.execute("""UPDATE runs SET lease=?, heartbeat_at=?, lease_until=?, job_attempts=? WHERE id=?""",
+                       (token, stamp, stamp + LEASE_SECONDS, attempt, run_id))
+            self._event(db, run, "starting", "Worker claimed repair", f"Execution attempt {attempt}.",
+                        status="running", job_attempt=attempt, retry_at=None, error=None, evidence=None,
+                        files=[], checks=[], provider_record=None, provider_timed_out=False)
+            return token
+
+    def heartbeat(self, run_id: str, token: str) -> bool:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stamp = time.time()
+            return db.execute("""UPDATE runs SET heartbeat_at=?, lease_until=? WHERE id=? AND lease=?
+                                 AND lease_until>? AND status IN ('running','cancelling')""",
+                              (stamp, stamp + LEASE_SECONDS, run_id, token, stamp)).rowcount == 1
+
+    @staticmethod
+    def _release(db: sqlite3.Connection, run_id: str) -> None:
+        db.execute("UPDATE runs SET lease=NULL, heartbeat_at=NULL, lease_until=NULL WHERE id=?", (run_id,))
+
+    @staticmethod
+    def _settle_attempts(run: dict, outcome: str) -> list[dict]:
+        attempts = run.get("repair_attempts", [])
+        for attempt in attempts:
+            if attempt["verification"] != "in_progress":
+                continue
+            attempt.update(verification=outcome, finished_at=now())
+            if (provider := attempt.get("provider")) is not None:
+                provider["verification"] = outcome
+                if provider.get("stop_reason") == "in_progress":
+                    provider["stop_reason"] = outcome
+        return attempts
+
+    def _requeue(self, db: sqlite3.Connection, row: sqlite3.Row, run: dict, reason: str, *, interrupted: bool) -> None:
+        attempts = self._settle_attempts(run, "interrupted")
+        if row["job_attempts"] >= MAX_JOB_ATTEMPTS:
+            self._event(db, run, "interrupted" if interrupted else "failed", "Retry limit reached", reason,
+                        status="failed", error=reason, repair_attempts=attempts, retry_at=None)
+            return
+        available = time.time() + 2 ** max(0, row["job_attempts"] - 1)
+        db.execute("UPDATE runs SET available_at=? WHERE id=?", (available, run["id"]))
+        self._event(db, run, "queued", "Repair scheduled for retry", reason,
+                    status="queued", retry_at=datetime.fromtimestamp(available, timezone.utc).isoformat(),
+                    repair_attempts=attempts)
+
+    def _mark_cancelled(self, db: sqlite3.Connection, run: dict) -> dict:
+        return self._event(db, run, "cancelled", "Repair cancelled", "The run has stopped.",
+                           status="cancelled", retry_at=None, error=None,
+                           repair_attempts=self._settle_attempts(run, "cancelled"))
+
+    def cancel(self, run_id: str) -> dict:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = json.loads(self._row(db, run_id)["data"])
+            if run["status"] == "queued":
+                return self._mark_cancelled(db, run)
+            if run["status"] == "running":
+                return self._event(db, run, "cancelling", "Cancellation requested",
+                                   "Waiting for the active operation to stop.", status="cancelling")
+            if run["status"] in {"cancelling", "cancelled"}:
+                return run
+            raise ValueError("Only an active repair can be cancelled")
+
+    def release(self, run_id: str, token: str, retry_reason: str | None) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._row(db, run_id)
+            if row["lease"] != token:
+                return
+            self._release(db, run_id)
+            run = json.loads(row["data"])
+            if row["status"] == "cancelling":
+                self._mark_cancelled(db, run)
+            elif row["status"] == "running":
+                self._requeue(db, row, run, retry_reason or "The worker stopped before the repair finished.",
+                              interrupted=retry_reason is None)
+
+    def reserve_cloud(self, request_id: str, cost: int, limit: int) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            spent = db.execute("SELECT coalesce(sum(cost_microusd), 0) FROM cloud_reservations").fetchone()[0]
+            if cost <= 0 or spent + cost > limit:
+                raise ValueError("OpenAI workspace spending limit reached. Increase the configured budget or select Ollama.")
+            db.execute("INSERT INTO cloud_reservations VALUES (?, ?)", (request_id, cost))
 
     def decide(self, run_id: str, decision: str, patch_digest: str, note: str,
                *, source_check: Callable[[dict], None] | None = None) -> dict:
@@ -116,13 +311,6 @@ class Store:
             db.execute("UPDATE runs SET updated_at=?, status=?, data=? WHERE id=?",
                        (run["updated_at"], run["status"], canonical(run), run_id))
         return run
-
-    def recover(self) -> None:
-        for run in self.list():
-            if run["status"] in {"queued", "running"}:
-                self.event(run["id"], "interrupted", "Worker interrupted",
-                           "The server restarted before verification completed. Start a new run.",
-                           status="failed", error="Worker interrupted by server restart")
 
 
 def verify_record(run: dict) -> bool:
@@ -166,4 +354,6 @@ def _verify_record(run: dict) -> bool:
             execution = run.get("execution_record")
             if not isinstance(execution, dict) or digest(execution) != evidence.get("execution_record_sha256"):
                 return False
+        if evidence.get("version", 1) >= 4 and digest(run.get("repair_attempts")) != evidence.get("repair_attempts_sha256"):
+            return False
     return True

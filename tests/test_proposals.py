@@ -1,7 +1,7 @@
 import pytest
 
 from fixforge.config import Settings
-from fixforge.proposals import EditMatchError, output_schema, parse_exact_proposal, parse_proposal
+from fixforge.proposals import EditMatchError, materialize_diff, output_schema, parse_exact_proposal, parse_proposal
 
 
 @pytest.mark.parametrize("path,source,old,match", [
@@ -22,6 +22,31 @@ def test_exact_proposal_preserves_context_and_supplied_regression():
     converted = parse_exact_proposal(proposal, {"app.py": original}, supplied_regression="reviewed test")
     assert converted["edits"] == [dict(path="app.py", content="first = 1\nvalue = 4\nlast = 3\n")]
     assert converted["regression"] == "reviewed test"
+
+
+def test_exact_proposal_combines_disjoint_edits_and_rejects_overlap():
+    proposal = dict(rationale="Modify both values separately", plan=["Repair"], edits=[
+        dict(path="app.py", old="one=1", new="one=3"), dict(path="app.py", old="two=2", new="two=4"),
+    ])
+    files = {"app.py": "one=1\ntwo=2\n"}
+    assert parse_exact_proposal(proposal, files, supplied_regression="test")["edits"] == [
+        {"path": "app.py", "content": "one=3\ntwo=4\n"}
+    ]
+    proposal["edits"][1]["old"] = "=1\ntwo"
+    with pytest.raises(EditMatchError, match="overlap"):
+        parse_exact_proposal(proposal, files, supplied_regression="test")
+
+
+def test_unified_diff_applies_exact_ranges_and_preserves_missing_final_newline():
+    diff = "--- a/app.py\n+++ b/app.py\n@@ -2 +2 @@\n-value = 1\n\\ No newline at end of file\n"
+    diff += "+value = 2\n\\ No newline at end of file\n"
+    files = {"app.py": "# unchanged\nvalue = 1"}
+    assert materialize_diff(diff, files) == [{"path": "app.py", "content": "# unchanged\nvalue = 2"}]
+    for invalid in (diff.replace("value = 1", "value = 9"), diff.replace("@@ -2", "@@ -1"),
+                    diff + diff, diff.replace("b/app.py", "b/tests.py"),
+                    diff + "@@ -2 +2 @@\n-value = 1\n+value = 3\n"):
+        with pytest.raises(EditMatchError):
+            materialize_diff(invalid, files)
 
 
 def test_structured_output_schema_forbids_extra_keys():

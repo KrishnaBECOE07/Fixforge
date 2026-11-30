@@ -114,6 +114,8 @@ def evaluate_case(client: TestClient, output: Path, case: str, repository: Path,
     return dict(case=case, repository=repo_id, run_id=run["id"], status=run["status"], verified=verdict,
                 stop_reason=run["error"], stop_category=failure_category(run) if run["status"] == "failed" else None,
                 edit_format=(run.get("provider_record") or {}).get("edit_format"),
+                repair_attempts=[{key: attempt[key] for key in ("number", "job_attempt", "stage", "verification", "patch_sha256")
+                                  if key in attempt} for attempt in run.get("repair_attempts", [])],
                 usage=(run.get("provider_record") or {}).get("usage"), duration_ms=run.get("duration_ms"),
                 source_sha256=run.get("source_sha256"), acceptance_test_sha256=hashlib.sha256(private_test).hexdigest(),
                 independent_before=before["report"], independent_after=after["report"] if after else None,
@@ -126,6 +128,8 @@ def main() -> None:
     parser.add_argument("--image", default="python:3.11-slim", help="A pre-pulled Linux Docker image")
     parser.add_argument("--case", action="append", choices=CASES, help="Select a case. Repeat to select several.")
     parser.add_argument("--operator-test", action="store_true", help="Supply a regression for the public issue example")
+    parser.add_argument("--patch-format", choices=("provider_default", "unified_diff"), default="provider_default")
+    parser.add_argument("--repair-attempts", type=int, choices=(2, 3), default=3)
     parser.add_argument("--output", type=Path, default=Path(".fixforge/evaluation"))
     args = parser.parse_args()
 
@@ -138,11 +142,13 @@ def main() -> None:
                                              ignore=shutil.ignore_patterns("__pycache__"))
                         for name in ("inventory", "dispatch")}
         settings = Settings(data_dir=output / "workbench", repositories=repositories, image=image,
-                            inference_provider="ollama", ollama_model=args.model)
+                            inference_provider="ollama", ollama_model=args.model,
+                            patch_format=args.patch_format, repair_attempts=args.repair_attempts)
         cases = list(dict.fromkeys(args.case or CASES))
         report = dict(started_at=now(), provider="ollama", model=args.model, image_id=image,
                       regression_origin="operator" if args.operator_test else "model",
                       architecture=architecture, limits=settings.inference_limits("ollama"),
+                      repair_attempts=settings.repair_attempts, patch_format=settings.patch_format,
                       requested_cases=cases, cases=[])
         print(f"Local trial directory: {output}", flush=True)
         with TestClient(create_app(settings)) as client:

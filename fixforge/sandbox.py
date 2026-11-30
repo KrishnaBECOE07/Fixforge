@@ -9,11 +9,18 @@ import sys
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Callable
 
 HARNESS = Path(__file__).with_name("harness.py")
 MAX_LOG = 256_000
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
+test_control: ContextVar[tuple[str, Callable[[], None]] | None] = ContextVar("test_control", default=None)
+
+
+class SandboxUnavailable(ValueError):
+    """The local Docker runner is temporarily unreachable."""
 
 
 def runner_env() -> dict[str, str]:
@@ -46,8 +53,13 @@ def resolve_docker_image(reference: str) -> tuple[str, str]:
             capture_output=True, text=True, timeout=8, check=False, env=runner_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
-        raise ValueError("Could not inspect the sandbox image. Check the Linux Docker engine.") from None
+        raise SandboxUnavailable("Could not inspect the sandbox image. Check the Linux Docker engine.") from None
     if result.returncode:
+        stderr = (result.stderr or "").lower()
+        if any(message in stderr for message in (
+            "cannot connect", "error during connect", "is the docker daemon running", "context deadline exceeded"
+        )):
+            raise SandboxUnavailable("The Linux Docker engine is temporarily unavailable.")
         raise ValueError("Sandbox image is unavailable locally. Check Docker and pre-pull the configured image.")
     fields = result.stdout.split()
     if len(fields) != 3 or not IMAGE_ID.fullmatch(fields[0]) or fields[1] != "linux":
@@ -68,9 +80,22 @@ def docker_command(workspace: Path, image: str, name: str) -> list[str]:
             "-I", "-B", "/harness.py", "/workspace"]
 
 
+def cleanup_interrupted_tests(run_id: str, attempt: int) -> None:
+    if not attempt:
+        return
+    # Every execution can start at most ten checks, including unsuccessful candidates.
+    names = [f"fixforge-{run_id}-{attempt}-{number}" for number in range(1, 11)]
+    try:
+        subprocess.run(["docker", "rm", "-f", *names], capture_output=True, timeout=8,
+                       check=False, env=runner_env())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def run_tests(workspace: Path, trusted_demo: bool, image: str, label: str) -> dict:
     """Only fixed curated code can use the host runner. AI/repository code requires Docker."""
-    name = "fixforge-" + uuid.uuid4().hex[:16]
+    control = test_control.get()
+    name = control[0] if control else "fixforge-" + uuid.uuid4().hex[:16]
     command = [sys.executable, "-I", "-B", str(HARNESS), str(workspace)] if trusted_demo else docker_command(workspace, image, name)
     # Never inherit API keys or user credentials in local trusted demo execution.
     env = runner_env()
@@ -94,11 +119,23 @@ def run_tests(workspace: Path, trusted_demo: bool, image: str, label: str) -> di
     reader = threading.Thread(target=consume, daemon=True)
     reader.start()
     try:
-        process.wait(timeout=30)
+        if control is None:
+            process.wait(timeout=30)
+        else:
+            while process.poll() is None:
+                control[1]()
+                remaining = started + 30 - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, 30)
+                try:
+                    process.wait(timeout=min(0.25, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
     except subprocess.TimeoutExpired:
         timed_out = True
-        process.kill()
     finally:
+        if process.poll() is None:
+            process.kill()
         if not trusted_demo:
             # Kill the container as well as the CLI on timeout; don't leave a runaway workload.
             try:

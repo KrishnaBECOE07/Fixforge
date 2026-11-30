@@ -4,7 +4,7 @@ import ast
 import difflib
 from pathlib import Path
 
-from .intelligence import MAX_FILE_BYTES, safe_path
+from .intelligence import MAX_FILE_BYTES, is_test_path, safe_path
 
 BLOCKED_MODULES = {"subprocess", "socket", "ctypes", "multiprocessing", "importlib", "shutil", "requests", "urllib", "http", "pickle"}
 BLOCKED_CALLS = {"exec", "eval", "compile", "__import__", "system", "popen", "remove", "unlink", "rmtree"}
@@ -22,7 +22,7 @@ def validate_proposal(root: Path, originals: dict[str, str], proposal: dict, reg
         safe_path(root, path)
         if path in seen or path not in originals or not path.endswith(".py"):
             raise ValueError("Edits must target distinct indexed Python files")
-        if path.startswith("tests/") or any(p.startswith("test") for p in Path(path).parts) or Path(path).name == "conftest.py":
+        if is_test_path(path):
             raise ValueError("Existing tests cannot be modified")
         if not isinstance(content, str) or len(content.encode()) > MAX_FILE_BYTES:
             raise ValueError("Patch content is missing or exceeds size limit")
@@ -60,6 +60,7 @@ def validate_regression(regression: object, originals: dict[str, str], path: str
 
 
 def _scan(source: str) -> ast.AST:
+    compile(source, "<fixforge-candidate>", "exec")
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

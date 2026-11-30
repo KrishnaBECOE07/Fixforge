@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -25,7 +26,7 @@ from .providers import check_ollama_model, check_openai_model, read_github_issue
 from .provenance import assert_source_current, capture_source, git_state
 from .publisher import check_publication_access, preview_publication, publication_credentials_configured, publish_repair
 from .sandbox import docker_available, resolve_docker_image
-from .store import Store, verify_record
+from .store import ACTIVE_STATUSES, QueueFull, Store, digest, verify_record
 
 
 class IssueInput(BaseModel):
@@ -93,15 +94,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     store = Store(settings.data_dir)
     engine = Engine(settings, store)
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fixforge")
-    submission_lock = threading.Lock()
     publication_lock = threading.Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        store.recover()
-        yield
-        pool.shutdown(wait=True, cancel_futures=False)
+        engine.worker.start()
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(engine.worker.stop)
 
     app = FastAPI(title="FixForge", version=__version__, lifespan=lifespan)
     app.state.store, app.state.engine = store, engine
@@ -164,7 +165,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             files, revision = capture_source(repository)
             if require_tests:
                 require_test_layout(files)
-            index = index_repository(files, values["title"] + " " + values["body"])
+            index = index_repository(files, values["title"] + " " + values["body"],
+                                     revision_key=revision["identity_sha256"])
             return prepare_disclosure(settings, {**values, "provider": provider}, files, index, revision)
         except (OSError, UnicodeError):
             raise HTTPException(422, "Could not read the registered Python source as UTF-8") from None
@@ -176,8 +178,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok", "version": __version__}
 
     def provider_configs() -> dict:
+        try:
+            settings.require_openai_budget()
+            budget_configured = True
+        except ValueError:
+            budget_configured = False
         return {"ollama": {"model": settings.ollama_model, "configured": bool(settings.ollama_model.strip())},
-                "openai": {"model": settings.model, "configured": bool(settings.model.strip() and settings.api_key.strip())}}
+                "openai": {"model": settings.model, "configured": bool(settings.model.strip() and settings.api_key.strip()
+                                                                       and budget_configured)}}
 
     @app.get("/api/config")
     def config():
@@ -193,13 +201,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "limits": {"context_chars": limits["context_chars"],
                            "output_tokens": limits["output_tokens"],
                            "provider_timeout_seconds": limits["timeout_seconds"],
-                           "attempts": 1},
+                           "attempts": settings.repair_attempts,
+                           "concurrent_jobs": settings.max_concurrent_jobs,
+                           "queue_capacity": settings.queue_capacity},
                 "edition": "local-first", "scope": "Python · standard library · unittest"}
 
     def check_model(provider: InferenceProvider) -> None:
         if provider == "ollama":
             check_ollama_model(settings.ollama_model)
         else:
+            if not settings.api_key.strip():
+                raise ValueError("Configure OPENAI_API_KEY in .env first")
+            settings.require_openai_budget()
             check_openai_model(settings)
 
     def model_readiness(provider: InferenceProvider) -> dict:
@@ -210,7 +223,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if provider == "ollama" else "Set the API key and model in .env, or select Ollama for local inference.")
             return check_result("blocked", str(exc), hint)
         detail = ("Local Ollama model is available." if provider == "ollama"
-                  else "OpenAI model is accessible. Account credits are checked at inference.")
+                  else "OpenAI model is accessible and a workspace budget is configured.")
         return check_result("ready", detail)
 
     def docker_readiness() -> dict:
@@ -275,7 +288,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/runs")
     def runs():
-        return store.list()
+        return [{key: value for key, value in run.items() if key not in {"repair_attempts", "locked_regression"}}
+                for run in store.list()]
 
     @app.get("/api/runs/{run_id}")
     def run_detail(run_id: str):
@@ -283,9 +297,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {**run, "integrity_valid": verify_record(run)}
 
     @app.post("/api/runs", status_code=202)
-    def create_run(data: RunInput):
-        if sum(run["status"] in {"queued", "running"} for run in store.list()) >= 4:
-            raise HTTPException(429, "The local queue is full. Wait for a run to finish.")
+    def create_run(data: RunInput, request: Request):
+        key = request.headers.get("idempotency-key")
+        if key is not None and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
+            raise HTTPException(422, "Idempotency-Key must be 1–128 letters, digits, or . _ : -")
+        request_digest = digest(data.model_dump())
+        try:
+            previous = store.existing_submission(key, request_digest)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if previous is not None:
+            return previous
         if data.provider == "demo":
             fixture = FIXTURES.get(data.fixture_id or "payment-zero")
             if fixture is None:
@@ -311,12 +333,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(409, str(exc)) from None
             values["source_review_sha256"] = data.source_review_sha256
             values["reviewed_model"] = disclosure["model"]
-        with submission_lock:
-            if sum(run["status"] in {"queued", "running"} for run in store.list()) >= 4:
-                raise HTTPException(429, "The local queue is full. Wait for a run to finish.")
-            run = store.create(provider=data.provider, **values)
-            pool.submit(engine.execute, run["id"])
-        return run
+            values["review_policy_version"] = 2
+        try:
+            return store.create(provider=data.provider, idempotency_key=key, request_sha256=request_digest,
+                                capacity=settings.queue_capacity, **values)
+        except QueueFull as exc:
+            raise HTTPException(429, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(run_id: str):
+        try:
+            return store.cancel(run_id)
+        except KeyError:
+            raise HTTPException(404, "Run not found") from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
 
     @app.post("/api/runs/{run_id}/review")
     def review(run_id: str, data: ReviewInput):
@@ -373,13 +406,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/metrics")
     def metrics():
         runs = store.list()
-        done = [r for r in runs if r["status"] not in {"queued", "running"}]
+        done = [r for r in runs if r["status"] not in ACTIVE_STATUSES | {"cancelled"}]
         verified = [r for r in done if r.get("evidence")]
         return dict(total=len(runs), completed=len(done), verified=len(verified),
                     approved=sum(r["status"] == "approved" for r in runs),
                     failed=sum(r["status"] == "failed" for r in runs),
+                    cancelled=sum(r["status"] == "cancelled" for r in runs),
                     success_rate=round(100 * len(verified) / len(done), 1) if done else None,
-                    mean_duration_ms=round(sum(r.get("duration_ms", 0) for r in done) / len(done)) if done else None,
+                    mean_duration_ms=round(sum(r.get("duration_ms") or 0 for r in done) / len(done)) if done else None,
                     demo_runs=sum(r["provider"] == "demo" for r in runs),
                     ai_runs=sum(r["provider"] != "demo" for r in runs),
                     model_outcomes=model_outcomes(runs))

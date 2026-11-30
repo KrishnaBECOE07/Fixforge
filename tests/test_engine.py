@@ -1,4 +1,5 @@
 import copy
+import time
 
 import pytest
 
@@ -91,22 +92,29 @@ def test_approval_binds_exact_patch_and_is_single_decision(setup_engine):
         store.decide(run["id"], "reject", verified["evidence"]["patch_sha256"], "")
 
 
-def test_restart_never_marks_incomplete_work_successful(setup_engine):
-    _, store = setup_engine
+def test_restart_recovers_incomplete_work_without_stale_evidence(setup_engine):
+    engine, store = setup_engine
     run = create_fixture(store)
-    store.update(run["id"], status="running")
-    store.recover()
-    assert store.get(run["id"])["status"] == "failed"
+    assert store.claim(run["id"], 1)
+    with store.connect() as db:
+        db.execute("UPDATE runs SET lease_until=? WHERE id=?", (time.time() - 1, run["id"]))
+    engine.execute(run["id"])
+    assert store.get(run["id"])["status"] == "queued"
     assert store.get(run["id"])["evidence"] is None
+    with store.connect() as db:
+        db.execute("UPDATE runs SET available_at=0 WHERE id=?", (run["id"],))
+    engine.execute(run["id"])
+    assert store.get(run["id"])["job_attempt"] == 2
+    assert store.get(run["id"])["status"] == "review"
 
 
-@pytest.mark.parametrize("target", ["issue", "revision", "provider", "explanation", "source_hash", "review_event", "execution"])
+@pytest.mark.parametrize("target", ["issue", "revision", "provider", "explanation", "source_hash", "review_event", "execution", "attempt"])
 def test_manifest_binds_source_usage_and_runtime_metadata(setup_engine, target):
     engine, store = setup_engine
     run = create_fixture(store)
     engine.execute(run["id"])
     value = store.get(run["id"])
-    assert value["evidence"]["version"] == 3
+    assert value["evidence"]["version"] == 4
     if target == "issue":
         value["title"] = "different issue"
     elif target == "revision":
@@ -119,6 +127,8 @@ def test_manifest_binds_source_usage_and_runtime_metadata(setup_engine, target):
         value["source_sha256"] = "a" * 64
     elif target == "execution":
         value["execution_record"]["harness_sha256"] = "a" * 64
+    elif target == "attempt":
+        value["repair_attempts"][0]["verification"] = "edited"
     else:
         value["events"].pop()
     assert not verify_record(value)
@@ -167,4 +177,4 @@ def test_harness_change_stops_verification_before_inference(setup_engine, monkey
     result = store.get(run["id"])
     assert result["status"] == "failed" and result["evidence"] is None
     assert "Test harness changed" in result["error"]
-    assert "provider_record" not in result
+    assert result.get("provider_record") is None

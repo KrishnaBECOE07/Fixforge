@@ -31,6 +31,12 @@ def valid_report(check: dict) -> bool:
                 or not isinstance(row.get("failure_categories"), list)
                 or not all(isinstance(category, str) for category in row["failure_categories"])):
             return False
+        calls = row.get("production_calls", [])
+        if not isinstance(calls, list) or len(calls) > 64 or any(
+            not isinstance(call, dict) or any(not isinstance(call.get(key), str) for key in ("path", "symbol"))
+            for call in calls
+        ):
+            return False
     return True
 
 

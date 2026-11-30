@@ -1,17 +1,39 @@
 """Fixed test entrypoint. Stdlib only; repository code stays in the workload."""
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(sys.argv[1]).resolve()
 MAX_TESTS = 200
+ROOT_PREFIX = os.fspath(ROOT) + os.sep
 
 
 class EvidenceResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.outcomes = {}
+        self.production_calls = set()
+
+    def trace_call(self, frame, event, arg):
+        filename = frame.f_code.co_filename
+        if event == "call" and filename.startswith(ROOT_PREFIX) and len(self.production_calls) < 64:
+            path = filename[len(ROOT_PREFIX):].replace(os.sep, "/")
+            if not path.startswith("tests/"):
+                symbol = frame.f_code.co_qualname.replace(".<locals>.", ".")
+                self.production_calls.add((path, symbol))
+        return None
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.production_calls.clear()
+        self.previous_trace = sys.gettrace()
+        sys.settrace(self.trace_call)
+
+    def stopTest(self, test):
+        sys.settrace(self.previous_trace)
+        super().stopTest(test)
 
     def record(self, test, outcome, err=None):
         frames = []
@@ -35,7 +57,9 @@ class EvidenceResult(unittest.TextTestResult):
             else:
                 category = "production_runtime" if frames else "test_error"
         entry = dict(outcome=outcome, exception=exception, category=category,
-                     production_frames=sorted(set(frames))[:8])
+                     production_frames=sorted(set(frames))[:8],
+                     production_calls=[dict(path=path, symbol=symbol)
+                                       for path, symbol in sorted(self.production_calls)] if err else [])
         previous = self.outcomes.get(test.id())
         categories = set((previous or {}).get("failure_categories", []))
         if category:

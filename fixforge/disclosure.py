@@ -23,7 +23,7 @@ def contains_credential(text: str) -> bool:
 
 
 def prepare_disclosure(settings: Settings, run: dict, files: dict[str, str],
-                       index: list[dict], revision: dict) -> dict:
+                       index: list[dict], revision: dict, *, legacy: bool = False) -> dict:
     provider = run["provider"]
     issue = {"title": run["title"], "body": run["body"]}
     if any(contains_credential(text) for text in issue.values()):
@@ -64,6 +64,10 @@ def prepare_disclosure(settings: Settings, run: dict, files: dict[str, str],
                       provider=provider, model=settings.model_for(provider),
                       source_identity_sha256=revision["identity_sha256"],
                       input=reviewed_input)
+    if not legacy:
+        disclosure["repair_policy"] = {"version": 2, "attempts_per_execution": settings.repair_attempts,
+                                       "patch_format": settings.patch_format,
+                                       "feedback": "verification diagnostics and a fixed regression"}
     return {**disclosure, "sha256": digest(disclosure)}
 
 

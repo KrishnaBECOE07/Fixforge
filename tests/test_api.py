@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from fixforge.api import create_app
 from fixforge.config import GitHubTarget, Settings
+from conftest import CLOUD_BUDGET
 
 
 @pytest.fixture
@@ -63,6 +64,7 @@ def test_incorrect_patch_challenge_stops_before_replay_or_approval(client):
 
 
 def test_model_outcomes_include_timeouts_and_keep_regression_authors_separate(client):
+    client.app.state.engine.worker.stop()
     store = client.app.state.store
 
     def create(provider="ollama", **fields):
@@ -100,7 +102,8 @@ def test_api_rejects_unconfigured_ai_and_unknown_fixture(client):
     assert client.post("/api/runs", json={"provider": "openai"}).status_code == 409
     assert client.post("/api/runs", json={"fixture_id": "nonexistent"}).status_code == 422
     assert client.get("/api/runs/not-found").status_code == 404
-    assert client.get("/api/config").json()["ai_configured"] is False
+    config = client.get("/api/config").json()
+    assert config["ai_provider"] == "ollama" and not config["providers"]["openai"]["configured"]
     assert "api_key" not in client.get("/api/config").text
 
 
@@ -182,7 +185,7 @@ def test_github_issue_must_match_the_configured_checkout(tmp_path, monkeypatch, 
     source, issue = preview_repository
     issue["issue_url"] = "https://github.com/another/repository/issues/1"
     settings = Settings(data_dir=tmp_path / "data", api_key="test-only", repositories={"pilot": source},
-                        github_targets={"pilot": GitHubTarget("owner/pilot", "main")})
+                        github_targets={"pilot": GitHubTarget("owner/pilot", "main")}, **CLOUD_BUDGET)
     monkeypatch.setattr("fixforge.providers.http.client.HTTPSConnection",
                         lambda *_args, **_kwargs: pytest.fail("Mismatched issue reached GitHub"))
     monkeypatch.setattr("fixforge.api.capture_source", lambda *_: pytest.fail("Mismatched issue reached the checkout"))
@@ -200,22 +203,28 @@ def test_worker_rejects_drift_after_queueing_before_docker_or_inference(tmp_path
     monkeypatch.setattr("fixforge.api.check_openai_model", lambda _: None)
     monkeypatch.setattr("fixforge.engine.resolve_docker_image", lambda _: pytest.fail("Worker reached Docker"))
     monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: pytest.fail("Worker reached inference"))
-    settings = Settings(data_dir=tmp_path / "data", api_key="test-only", repositories={"pilot": source})
+    settings = Settings(data_dir=tmp_path / "data", api_key="test-only", repositories={"pilot": source},
+                        inference_provider="openai", **CLOUD_BUDGET)
     app = create_app(settings)
-    execute = app.state.engine.execute
+    execute = app.state.engine.worker.execute
 
     def execute_after_change(run_id):
         (source / "app.py").write_text("value = 2\n")
-        execute(run_id)
+        return execute(run_id)
 
-    monkeypatch.setattr(app.state.engine, "execute", execute_after_change)
+    monkeypatch.setattr(app.state.engine.worker, "execute", execute_after_change)
     with TestClient(app) as client:
         preview = client.post("/api/source-preview", json=issue).json()
         response = client.post("/api/runs", json={**issue, "provider": "openai",
                                                 "source_review_sha256": preview["sha256"]})
         assert response.status_code == 202
         run_id = response.json()["id"]
-    run = app.state.store.get(run_id)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            run = app.state.store.get(run_id)
+            if run["status"] == "failed":
+                break
+            time.sleep(.025)
     assert run["status"] == "failed" and "changed since review" in run["error"]
     assert run["checks"] == []
 

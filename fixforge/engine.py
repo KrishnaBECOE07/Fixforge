@@ -1,48 +1,93 @@
 from __future__ import annotations
 
+import re
 import shutil
+import sqlite3
 import sys
 import time
 from pathlib import Path
 
 from .config import Settings
-from .disclosure import prepare_disclosure, require_review
+from .disclosure import contains_credential, prepare_disclosure, require_review
 from .fixtures import FIXTURES
-from .intelligence import index_repository, safe_path
-from .policy import REGRESSION_PATH, validate_proposal
-from .providers import ProviderTimeoutError, propose
+from .intelligence import index_repository, is_test_path, legacy_disclosure_order, read_sources, safe_path
+from .jobs import Worker
+from .policy import REGRESSION_PATH, validate_proposal, validate_regression
+from .providers import ProviderResponseError, ProviderTimeoutError, TransientProviderError, propose
 from .proposals import parse_proposal
 from .provenance import assert_source_current, capture_source, source_revision
-from .sandbox import harness_fingerprint, resolve_docker_image, run_tests
-from .store import Store, digest, issue_payload, now
+from .sandbox import SandboxUnavailable, harness_fingerprint, resolve_docker_image, run_tests, test_control
+from .store import JobStopped, Store, digest, issue_payload, now
 from .verification import assess_baseline, assess_patch, assess_replay, assess_reproduction
+
+
+FEEDBACK_EXCEPTIONS = {"AssertionError", "AttributeError", "IndexError", "KeyError", "NameError",
+                       "TypeError", "ValueError", "ZeroDivisionError", "RuntimeError", "ImportError",
+                       "ModuleNotFoundError", "SyntaxError"}
+TRANSIENT_ERRORS = (TransientProviderError, SandboxUnavailable)
+
+
+def failure_message(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        return str(exc)[:1000]
+    if isinstance(exc, SyntaxError):
+        return f"Invalid Python at line {exc.lineno or '?'}"
+    return f"{type(exc).__name__}: execution failed; inspect local configuration"
+
+
+def related_regression(assessment: dict, check: dict, targets: set[tuple[str, str]],
+                       sources: dict[str, str]) -> dict:
+    if not assessment["accepted"]:
+        return assessment
+    failures = [row for row in check["report"]["outcomes"].values() if row["outcome"] in {"failed", "error"}]
+    for row in failures:
+        seen = {(call["path"], call["symbol"]) for call in row.get("production_calls", [])
+                if call["path"] in sources and not is_test_path(call["path"])}
+        if not seen or (targets and not any(
+                path == target_path and (symbol == target or symbol.startswith(target + "."))
+                for path, symbol in seen for target_path, target in targets)):
+            return {**assessment, "accepted": False,
+                    "reason": "The generated regression did not exercise the production behavior named in the issue. "
+                              "Supply an operator regression if the defect cannot be linked automatically."}
+    return {**assessment, "production_linkage": True}
 
 
 class Engine:
     def __init__(self, settings: Settings, store: Store):
         self.settings, self.store = settings, store
+        self.worker = Worker(settings, store, self._run_job)
 
     def execute(self, run_id: str) -> None:
+        """Synchronous entry point for an individual queued repair."""
+        self.worker.work_once(run_id)
+
+    def _run_job(self, run_id: str) -> str | None:
         started = time.monotonic()
         try:
             self._execute(run_id, started)
+        except (JobStopped, sqlite3.Error):
+            raise
+        except TRANSIENT_ERRORS as exc:
+            self.store.update(run_id, provider_timed_out=isinstance(exc, ProviderTimeoutError),
+                              duration_ms=round((time.monotonic() - started) * 1000))
+            return failure_message(exc)
         except Exception as exc:
-            if hasattr(exc, "provider_record"):
-                self.store.update(run_id, provider_record=exc.provider_record)
-            # Exception bodies from network clients may expose tokens. Provider adapters sanitize them.
-            message = str(exc)[:1000] if isinstance(exc, (ValueError, SyntaxError)) else f"{type(exc).__name__}: execution failed; inspect local configuration"
+            message = failure_message(exc)
             self.store.event(run_id, "failed", "Verification stopped", message, status="failed", error=message,
-                             provider_timed_out=isinstance(exc, ProviderTimeoutError),
                              duration_ms=round((time.monotonic() - started) * 1000))
+        return None
 
     def _execute(self, run_id: str, started: float) -> None:
         run = self.store.get(run_id)
         demo = run["provider"] == "demo"
         root = self.settings.data_dir / "workspaces" / run_id
-        original, patched = root / "original", root / "patched"
+        job_attempt = run["job_attempt"]
+        if job_attempt > 1 or (root / "original").exists():
+            root = root.with_name(f"{run_id}-{job_attempt}")
+        original = root / "original"
         original.mkdir(parents=True)
         self.store.event(run_id, "index", "Mapping the repository",
-                         "Building a bounded source snapshot and a Python AST symbol index.", status="running")
+                         "Building a bounded source snapshot and mapping Python symbols and dependencies.")
         if demo:
             fixture = FIXTURES[run["fixture_id"]]
             files = {fixture.path: fixture.original, "tests/__init__.py": "",
@@ -58,10 +103,14 @@ class Engine:
             if repository is None:
                 raise ValueError("Repository is not in the server allowlist")
             files, revision = capture_source(repository, original)
-        index = index_repository(files, run["title"] + " " + run["body"])
+        issue = run["title"] + " " + run["body"]
+        index = index_repository(files, issue, revision_key=revision["identity_sha256"])
         disclosure = None
         if not demo:
             disclosure = prepare_disclosure(self.settings, run, files, index, revision)
+            if run.get("review_policy_version") is None and run.get("source_review_sha256") != disclosure["sha256"]:
+                disclosure = prepare_disclosure(self.settings, run, files, legacy_disclosure_order(index, files, issue),
+                                                revision, legacy=True)
             require_review(run.get("source_review_sha256"), disclosure)
         harness_sha = harness_fingerprint()
         if demo:
@@ -72,92 +121,58 @@ class Engine:
             execution = {"runner": "Docker", "image_id": image_id,
                          "image_reference": self.settings.image, "architecture": architecture}
         execution["harness_sha256"] = harness_sha
+        test_number = 0
 
         def execute_check(workspace: Path, label: str) -> dict:
+            nonlocal test_number
+            self.store.checkpoint(run_id)
             if harness_fingerprint() != harness_sha:
                 raise ValueError("Test harness changed during verification. Start a new repair.")
-            check = run_tests(workspace, demo, image_id or "", label)
+            test_number += 1
+            scope = test_control.set((f"fixforge-{run_id}-{job_attempt}-{test_number}",
+                                      lambda: self.store.checkpoint(run_id)))
+            try:
+                check = run_tests(workspace, demo, image_id or "", label)
+            except OSError:
+                if not demo:
+                    raise SandboxUnavailable("Could not start a Docker test workload.") from None
+                raise
+            finally:
+                test_control.reset(scope)
+            self.store.checkpoint(run_id)
             if harness_fingerprint() != harness_sha:
                 raise ValueError("Test harness changed during verification. Start a new repair.")
+            if not demo and check["exit_code"] == 125 and check.get("report") is None:
+                raise SandboxUnavailable("Docker could not start the test container.")
             return check
 
         source_sha = digest(files)
         self.store.event(run_id, "baseline", "Checking the starting point",
                          f"Indexed {len(files)} files. Running the existing unittest suite before making changes.",
-                         index=index, source_sha256=source_sha, source_revision=revision,
-                         execution_record=execution)
+                         index=index, source_sha256=source_sha, source_revision=revision, execution_record=execution)
         baseline = execute_check(original, "Existing suite · original code")
         baseline["assessment"] = assess_baseline(baseline)
         self.store.update(run_id, checks=[baseline])
         if not baseline["assessment"]["accepted"]:
             raise ValueError(baseline["assessment"]["reason"])
-        self.store.event(run_id, "plan", "Forming a bounded repair",
-                         "Using a deterministic fixture recipe." if demo else
-                         "Sending the reviewed issue text and Python source to the configured model.")
-        raw_proposal = propose(self.settings, run, disclosure)
-        if not isinstance(raw_proposal, dict):
-            raise ValueError("Repair proposal must be an object")
-        provider = raw_proposal.get("_provider", dict(model="deterministic fixture" if demo else disclosure["model"],
-                                                     usage=dict(input_tokens=0, output_tokens=0, total_tokens=0) if demo else None,
-                                                     attempts=0 if demo else 1, limits={}))
-        self.store.update(run_id, provider_record=provider)
-        proposal = parse_proposal({k: v for k, v in raw_proposal.items() if k != "_provider"})
-        supplied = run.get("supplied_regression")
-        if supplied is not None and proposal["regression"] != supplied:
-            raise ValueError("The repair proposal changed the supplied regression.")
-        changes = validate_proposal(original, files, proposal, REGRESSION_PATH)
-        reproduction_detail = ("Running the supplied regression on the original code. A genuine failure is required."
-                               if supplied is not None else
-                               "Running the proposed regression on the original code. A genuine failure is required.")
-        self.store.event(run_id, "reproduce", "Testing the failure hypothesis",
-                         reproduction_detail,
-                         files=changes, rationale=proposal["rationale"], plan=proposal.get("plan", []))
-        regression = safe_path(original, REGRESSION_PATH)
-        regression.parent.mkdir(parents=True, exist_ok=True)
-        regression.write_text(proposal["regression"], encoding="utf-8")
-        reproduction = execute_check(original, "New regression · original code")
-        reproduction["assessment"] = assess_reproduction(baseline, reproduction)
-        checks = [baseline, reproduction]
-        self.store.update(run_id, checks=checks)
-        if not reproduction["assessment"]["accepted"]:
-            raise ValueError(reproduction["assessment"]["reason"])
-        self.store.event(run_id, "patch", "Applying the candidate patch",
-                         "The new test fails on the original. Applying production edits to an isolated copy.")
-        shutil.copytree(original, patched)
-        for change in changes:
-            target = safe_path(patched, change["path"])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(change["after"], encoding="utf-8")
-        self.store.event(run_id, "verify", "Checking the counterfactual",
-                         "Running the identical tests against the patched source. Existing tests must remain intact.")
-        verification = execute_check(patched, "Full suite · patched code")
-        verification["assessment"] = assess_patch(reproduction, verification)
-        checks.append(verification)
-        self.store.update(run_id, checks=checks)
-        if not verification["assessment"]["accepted"]:
-            raise ValueError(verification["assessment"]["reason"])
-        self.store.event(run_id, "verify", "Replaying the counterfactual",
-                         "Restoring original production code in a third copy. The same regression failures must return.")
-        rollback = root / "rollback"
-        shutil.copytree(patched, rollback)
-        for change in changes:
-            if change["kind"] == "modified":
-                safe_path(rollback, change["path"]).write_text(change["before"], encoding="utf-8")
-        replay = execute_check(rollback, "Counterfactual replay · restored code")
-        replay["assessment"] = assess_replay(baseline, reproduction, replay)
-        checks.append(replay)
-        self.store.update(run_id, checks=checks)
-        if not replay["assessment"]["accepted"]:
-            raise ValueError(replay["assessment"]["reason"])
+
+        named = {first or second for first, second in re.findall(
+            r"`([A-Za-z_]\w*(?:\.\w+)*)(?:\(\))?`|\b([A-Za-z_]\w*(?:\.\w+)*)\s*\(", issue)}
+        named = {name.lower() for name in named}
+        targets = {(row["path"], symbol["qualified_name"]) for row in index if not is_test_path(row["path"])
+                   for symbol in row["symbols"] if named & {symbol["name"].lower(), symbol["qualified_name"].lower()}}
+        proposal, changes, checks, attempts = self._repair(
+            run, files, original, root, disclosure, baseline, targets, execute_check)
         if not demo:
             assert_source_current(repository, revision)
+        provider = self.store.get(run_id)["provider_record"]
         self.store.event(run_id, "evidence", "Sealing the verification record",
-                         "Binding the source snapshot, exact patch, test output and event history with SHA-256 digests.")
+                         "Binding the source snapshot, exact patch, test output, attempts and event history.")
         current = self.store.get(run_id)
-        evidence = dict(version=3, generated_at=now(), source_sha256=source_sha,
+        evidence = dict(version=4, generated_at=now(), source_sha256=source_sha,
                         patch_sha256=digest(changes), checks_sha256=digest(checks),
                         source_revision_sha256=digest(revision), provider_record_sha256=digest(provider),
-                        execution_record_sha256=digest(execution),
+                        execution_record_sha256=digest(execution), repair_attempts_sha256=digest(attempts),
                         issue_sha256=digest(issue_payload(current)),
                         explanation_sha256=digest({"rationale": proposal["rationale"], "plan": proposal["plan"]}),
                         event_head=current["events"][-1]["hash"],
@@ -166,17 +181,178 @@ class Engine:
                         contracts={"baseline_passed": True, "regression_failed_before": True,
                                    "full_suite_passed_after": True, "existing_tests_preserved": True,
                                    "test_identities_preserved": True, "failure_classification_passed": True,
-                                   "counterfactual_replayed": True,
-                                   "source_identity_captured": True,
+                                   "counterfactual_replayed": True, "source_identity_captured": True,
                                    "patch_policy_passed": True, "human_review_required": True},
                         limitations=["Passing tests do not prove semantic correctness or security.",
+                                     "Generated regression linkage is heuristic. Review it against the issue.",
                                      "Event hashes detect accidental changes; they are not externally signed attestations.",
                                      "Static policy checks are heuristic, not a security proof."])
         evidence["manifest_sha256"] = digest(evidence)
         self.store.event(run_id, "review", "Ready for human review",
                          "Verification contracts passed. Review the diff and evidence before recording a decision.",
-                         status="review", evidence=evidence,
-                         duration_ms=round((time.monotonic() - started) * 1000))
+                         status="review", evidence=evidence, duration_ms=round((time.monotonic() - started) * 1000))
+
+    def _repair(self, run, files, original, root, disclosure, baseline, targets, execute_check):
+        run_id, demo = run["id"], run["provider"] == "demo"
+        supplied = run.get("supplied_regression")
+        locked = run.get("locked_regression")
+        regression = locked if locked is not None else supplied
+        attempts = run.get("repair_attempts", [])
+        feedback, reproduction = None, None
+        maximum = 1 if demo or "repair_policy" not in disclosure else self.settings.repair_attempts
+
+        for number in range(1, maximum + 1):
+            stage = "plan"
+            checks = [baseline]
+            changes = []
+            attempt = dict(number=len(attempts) + 1, job_attempt=run["job_attempt"],
+                           started_at=now(), verification="in_progress", provider=None, patch_sha256=None)
+            attempts.append(attempt)
+
+            def record_request(receipt: dict) -> None:
+                attempt["provider"] = dict(receipt)
+                self.store.update(run_id, repair_attempts=attempts)
+
+            def finish(outcome: str, error: str | None = None) -> None:
+                attempt.update(verification=outcome, finished_at=now(), stage=stage,
+                               error=error, checks=checks[1:])
+                provider = attempt["provider"]
+                if provider:
+                    provider = {**provider, "verification": outcome, "patch_sha256": attempt["patch_sha256"]}
+                    attempt["provider"] = provider
+                    receipts = [item["provider"] for item in attempts if item["provider"] and item["provider"].get("request_id")]
+                    usage = [item["usage"] for item in receipts if item.get("usage")]
+                    summary = {**provider, "attempts": len(receipts),
+                               "usage": {key: sum(item[key] for item in usage) for key in usage[0]} if usage else provider.get("usage")}
+                else:
+                    summary = self.store.get(run_id).get("provider_record")
+                self.store.update(run_id, allow_cancelling=True, checks=checks, files=changes,
+                                  provider_record=summary, repair_attempts=attempts)
+
+            self.store.event(run_id, "plan", f"Preparing candidate {number} of {maximum}",
+                             "Using a deterministic fixture recipe." if demo else
+                             "Using the reviewed source and any available verification feedback.",
+                             repair_attempts=attempts, files=[], checks=[baseline])
+            try:
+                if demo:
+                    raw = propose(self.settings, run, disclosure)
+                else:
+                    raw = propose(self.settings, run, disclosure, record_request, feedback, locked)
+                if not isinstance(raw, dict):
+                    raise ValueError("Repair proposal must be an object")
+                attempt["provider"] = raw.get("_provider") or {
+                    "model": "deterministic fixture" if demo else disclosure["model"],
+                    "usage": dict(input_tokens=0, output_tokens=0, total_tokens=0) if demo else None,
+                    "attempts": 0 if demo else 1, "limits": {},
+                }
+                self.store.update(run_id, allow_cancelling=True, repair_attempts=attempts)
+                self.store.checkpoint(run_id)
+                proposal = parse_proposal({k: v for k, v in raw.items() if k != "_provider"})
+                attempt.update(rationale=proposal["rationale"], plan=proposal["plan"])
+                if regression is not None and proposal["regression"] != regression:
+                    raise ValueError("The repair proposal changed the fixed regression.")
+                candidate_test = proposal["regression"]
+                attempt["regression_sha256"] = digest(candidate_test)
+                if reproduction is None:
+                    stage = "reproduce"
+                    self.store.event(run_id, stage, "Testing the failure hypothesis",
+                                     "The proposed test must demonstrate the reported failure on the original code.",
+                                     rationale=proposal["rationale"], plan=proposal["plan"])
+                    validate_regression(candidate_test, files)
+                    test_path = safe_path(original, REGRESSION_PATH)
+                    test_path.parent.mkdir(parents=True, exist_ok=True)
+                    test_path.write_text(candidate_test, encoding="utf-8")
+                    before = execute_check(original, "New regression · original code")
+                    assessment = assess_reproduction(baseline, before)
+                    if not demo and supplied is None:
+                        assessment = related_regression(assessment, before, targets, files)
+                    before["assessment"] = assessment
+                    checks.append(before)
+                    if not assessment["accepted"]:
+                        raise ValueError(assessment["reason"])
+                    reproduction = before
+                    regression = candidate_test
+                    if supplied is None and not demo:
+                        locked = regression
+                        self.store.update(run_id, locked_regression=regression)
+                else:
+                    checks.append(reproduction)
+
+                stage = "patch"
+                self.store.event(run_id, stage, "Applying the candidate patch",
+                                 "Checking syntax, allowed paths, and exact source before applying the production edits.",
+                                 rationale=proposal["rationale"], plan=proposal["plan"])
+                changes = validate_proposal(original, files, proposal, REGRESSION_PATH)
+                attempt["patch_sha256"] = digest(changes)
+                if not demo:
+                    reviewed = {entry["path"] for entry in disclosure["input"]["untrusted_repository"]}
+                    edited = {change["path"] for change in changes if change["kind"] == "modified"}
+                    if not edited <= reviewed:
+                        raise ValueError("The patch targets a file outside the reviewed model input.")
+                    if supplied is None:
+                        for row in reproduction["report"]["outcomes"].values():
+                            if row["outcome"] in {"failed", "error"} and not any(
+                                call["path"] in edited for call in row.get("production_calls", [])
+                            ):
+                                raise ValueError("The patch does not touch production code exercised by the failing regression.")
+                patched = root / ("patched" if number == 1 else f"patch-{number}")
+                shutil.copytree(original, patched)
+                for change in changes:
+                    safe_path(patched, change["path"]).write_text(change["after"], encoding="utf-8")
+                expected = {**files, **{change["path"]: change["after"] for change in changes}}
+                if read_sources(patched) != expected:
+                    raise ValueError("The materialized snapshot contains unexpected file changes.")
+                stage = "verify"
+                self.store.event(run_id, stage, "Checking the counterfactual",
+                                 "Running the same named tests and unchanged regression on the patched snapshot.")
+                after = execute_check(patched, "Full suite · patched code")
+                after["assessment"] = assess_patch(reproduction, after)
+                checks.append(after)
+                if not after["assessment"]["accepted"]:
+                    raise ValueError(after["assessment"]["reason"])
+
+                stage = "replay"
+                self.store.event(run_id, "verify", "Replaying the counterfactual",
+                                 "Restoring original production code and requiring the same regression failure.")
+                rollback = root / ("rollback" if number == 1 else f"replay-{number}")
+                shutil.copytree(patched, rollback)
+                for change in changes:
+                    if change["kind"] == "modified":
+                        safe_path(rollback, change["path"]).write_text(change["before"], encoding="utf-8")
+                if read_sources(rollback) != {**files, REGRESSION_PATH: candidate_test}:
+                    raise ValueError("The replay snapshot differs from the original code and fixed regression.")
+                replay = execute_check(rollback, "Counterfactual replay · restored code")
+                replay["assessment"] = assess_replay(baseline, reproduction, replay)
+                checks.append(replay)
+                if not replay["assessment"]["accepted"]:
+                    raise ValueError(replay["assessment"]["reason"])
+            except JobStopped:
+                raise
+            except Exception as exc:
+                if hasattr(exc, "provider_record"):
+                    attempt["provider"] = exc.provider_record
+                reason = failure_message(exc)
+                finish("transient_failure" if isinstance(exc, TRANSIENT_ERRORS) else "failed", reason)
+                if (isinstance(exc, TRANSIENT_ERRORS) or number == maximum
+                        or not isinstance(exc, (ValueError, SyntaxError))
+                        or (stage == "plan" and not isinstance(exc, ProviderResponseError))
+                        or (stage == "reproduce" and regression is not None)
+                        or stage == "replay"
+                        or "Test harness changed" in reason):
+                    raise
+                failure_rows = (checks[-1].get("report") or {}).get("outcomes", {}).values()
+                exceptions = sorted({row.get("exception") for row in failure_rows
+                                     if row.get("exception") in FEEDBACK_EXCEPTIONS})
+                feedback = {"stage": stage, "reason": reason, "exceptions": exceptions}
+                if run["provider"] == "ollama" and changes:
+                    patch = "".join(change["diff"] for change in changes if change["kind"] == "modified")[:2000]
+                    if not contains_credential(patch):
+                        feedback["previous_patch_excerpt"] = patch
+                continue
+
+            finish("passed")
+            return proposal, changes, checks, attempts
+        raise RuntimeError("Repair attempt limit reached")
 
 
 def review_markdown(run: dict) -> str:

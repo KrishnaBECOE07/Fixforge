@@ -1,6 +1,8 @@
-export async function api<T>(path: string, body?: unknown): Promise<T> {
+export async function api<T>(path: string, body?: unknown, idempotencyKey?: string): Promise<T> {
   const response = await fetch(`/api${path}`, body === undefined ? undefined : {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', ...(idempotencyKey ? {'Idempotency-Key': idempotencyKey} : {})},
+    body: JSON.stringify(body),
   })
   if (!response.ok) {
     const error = await response.json().catch(() => null)

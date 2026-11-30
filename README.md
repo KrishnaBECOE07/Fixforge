@@ -55,7 +55,8 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 - Python AST indexing: functions, classes, imports, source hashes and lexical relevance ranking.
 - A bounded repair state machine with SQLite history and interrupted-worker recovery.
 - Four curated challenges run actual Python tests. Three verify repairs for payments, pagination, and whitespace. The incorrect-patch challenge shows the full suite blocking a candidate that only satisfies the new regression.
-- Local Ollama and OpenAI Responses adapters with structured proposals, local schema validation, one bounded attempt and usage receipts for standard-library Python repositories.
+- Durable SQLite repair queue with cancellation, crash recovery and retry backoff.
+- Local Ollama and optional OpenAI Responses adapters with bounded patch correction, strict unified diff support and per-request receipts for standard-library Python repositories.
 - Local source review before inference. The review binds the issue text and Python files to the model and source revision.
 - Public/private GitHub **issue reading**, with an optional server-side token.
 - Separate original and patched snapshots; your checkout remains untouched.
@@ -76,13 +77,13 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 v0.2 supports **small Python repositories using standard-library dependencies and `unittest`**, with 1–200 discovered tests under `tests/test_*.py` (including the generated regression). Use `tests/__init__.py` for portable discovery and package subdirectories. Only Python files are copied; configuration, assets, data and installed dependencies are not copied. Limit: 200 files, 2 MB in total, 64 KB per file.
 
 1. Copy `.env.example` to `.env` if you haven't already created it.
-2. Use [local Ollama](#run-ollama-locally) for inference without paid API credits. To use OpenAI, set `OPENAI_API_KEY` and `FIXFORGE_MODEL` with a key that can read the configured model and create Responses.
+2. Use [local Ollama](#run-ollama-locally) for inference. To enable OpenAI, configure `OPENAI_API_KEY`, `FIXFORGE_MODEL` and the workspace budget and model rates in [.env.example](.env.example).
 3. Register a repository path in `FIXFORGE_REPOSITORIES`. The UI accepts registered IDs only.
 4. Start Docker Desktop with the Linux engine, then pull `python:3.11-slim` (or the image configured in `.env`). Tests never pull images automatically.
-5. Restart the FixForge server. Select **New repair → AI repository repair**, choose a provider and repository, and select **Check readiness**. FixForge checks the Python source and test layout, model access, Linux Docker, and the local test image. The OpenAI check uses [model metadata](https://developers.openai.com/api/reference/resources/models/methods/retrieve). Credits are checked when inference starts.
+5. Restart the FixForge server. Select **New repair → AI repository repair**, choose a provider and repository, and select **Check readiness**. FixForge checks the Python source and test layout, model access, Linux Docker, and the local test image. The OpenAI check uses model metadata and verifies that a workspace budget is configured. [OpenAI model metadata](https://developers.openai.com/api/reference/resources/models/methods/retrieve)
 6. Enter an issue title, expected behavior, and reproduction steps. To import a GitHub issue, first map your checkout in `FIXFORGE_GITHUB_TARGETS`. FixForge accepts issues from that mapped repository and shows the imported text for review.
 7. Choose **Model-written** to have the model propose the regression and patch. Choose **Operator-supplied** to paste your own Python `unittest` module and have the model propose the production patch.
-8. Select **Review source** to inspect what the model will receive. Once preflight passes, select **Start local repair** for Ollama or **Send to OpenAI and start** for OpenAI. Changes to the issue, test, checkout, or inference provider require a new review.
+8. Select **Review source** to inspect what the model will receive. Once preflight passes, select **Start local repair** for Ollama or **Send to OpenAI and start** for OpenAI. Changes to the issue, test, checkout, provider or repair policy require a new review.
 
 Example configuration:
 
@@ -124,7 +125,13 @@ Run `python -m fixforge doctor` to check the model, registered checkout and Dock
 
 ## Bound inference requests
 
-Configure `FIXFORGE_MAX_OUTPUT_TOKENS` (256–16,000) and `FIXFORGE_MAX_CONTEXT_CHARS` (1,000–120,000) in `.env`. OpenAI defaults are 10,000 output tokens, 90,000 selected source characters and a 90-second request timeout (`FIXFORGE_PROVIDER_TIMEOUT_SECONDS`, 5–120). Ollama caps the shared budgets at 4,096 output tokens and 16,000 selected source characters and uses an 8,192-token context window. Its default timeout is 300 seconds (`FIXFORGE_OLLAMA_TIMEOUT_SECONDS`, 5–600) to allow local hardware time to generate a repair. Each run makes one model attempt. Reported token usage is retained even for incomplete or schema-invalid provider responses when available.
+Configure `FIXFORGE_MAX_OUTPUT_TOKENS` (256–16,000) and `FIXFORGE_MAX_CONTEXT_CHARS` (1,000–120,000) in `.env`. OpenAI defaults to 10,000 output tokens, 90,000 selected source characters and a 90-second request timeout (`FIXFORGE_PROVIDER_TIMEOUT_SECONDS`, 5–120). Ollama caps those budgets at 4,096 output tokens and 16,000 selected source characters, uses an 8,192-token context window and defaults to a 300-second timeout (`FIXFORGE_OLLAMA_TIMEOUT_SECONDS`, 5–600).
+
+AI repairs try up to three candidates per job execution. Set `FIXFORGE_REPAIR_ATTEMPTS=2` for a shorter loop or `FIXFORGE_PATCH_FORMAT=unified_diff` to request exact unified hunks. Each candidate has its own receipt and verification result. Once a regression reliably reproduces the failure, later candidates use the same test. Compare repair quality using the [independent benchmark](examples/evaluation).
+
+The queue accepts four active repairs and runs one at a time by default. Configure `FIXFORGE_QUEUE_CAPACITY` and `FIXFORGE_MAX_CONCURRENT_JOBS` to change those limits. Queued repairs survive restarts. After a crash or a transient provider failure, the same repair has up to three job executions with backoff. Select **Cancel repair** to stop a queued job immediately or halt a running job at a safe checkpoint. An inference request already in flight may continue until its configured deadline.
+
+OpenAI is opt-in and FixForge never falls back from Ollama to a paid provider. FixForge reserves an estimated upper cost before each OpenAI request against the cumulative SQLite workspace budget. Supply upper-bound model rates in micro-USD per million tokens, and use a provider-side account cap where a hard billing ceiling is required. Reservations survive crashes and ambiguous timeouts. Reported usage is saved when available.
 
 Ollama proposes a text replacement for each edited file. FixForge requires the original text to match exactly once in the reviewed source before reconstructing the file and applying the same patch policy and verification gates.
 

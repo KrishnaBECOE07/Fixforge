@@ -51,7 +51,7 @@ Install the dependencies in `requirements.lock`, start the Linux Docker engine a
 python -m examples.evaluation.run
 ```
 
-Use `--case next_departure` to run one case, or repeat `--case` to select several. `--model` and `--image` let you choose another local model or pre-pulled image. Each invocation creates a new trial directory under `.fixforge/evaluation/` by default. It saves the per-case workbench evidence and a JSON report with run IDs, source and acceptance-test hashes, the image ID, model limits, and independent test outcomes. An infrastructure failure before a case can be attempted stops the evaluation. A model attempt that fails a gate remains in the reported denominator.
+Use `--case next_departure` to run one case, or repeat `--case` to select several. Select a local model with `--model`, a pre-pulled image with `--image`, unified patches with `--patch-format unified_diff`, or a two-candidate limit with `--repair-attempts 2`. Each invocation saves per-case workbench evidence and a JSON report under `.fixforge/evaluation/` by default. The report records run IDs, source and acceptance-test hashes, the image ID, repair attempts and independent test outcomes. An infrastructure failure before a case can be attempted stops the evaluation. A model attempt that fails a gate remains in the reported denominator.
 
 Run `python -m examples.evaluation.run --operator-test` to measure the same cases with a short operator-supplied regression for each public issue example. The independent acceptance tests still run separately.
 

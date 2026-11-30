@@ -29,26 +29,29 @@ Docker is mandatory for repository and AI runs. The curated demo uses fixed proj
 
 ```text
 queued → index → baseline → plan → reproduce → patch → verify (patch + restored-code replay) → evidence → review
-                                                                       ↘ approve / reject
-any execution failure → failed
-restart with unfinished work → failed / interrupted
+                                                                                                        ↘ approve / reject
+candidate failure → retry with feedback, up to the configured limit → failed if exhausted
+transient provider error or expired lease → queued with backoff → failed if exhausted
+queued → cancelled
+running → cancelling → cancelled
 ```
 
 The four test gates record unique discovered test IDs, per-test outcomes, exception classes, failure categories and production traceback paths. A matching count with substituted IDs fails. Original tests must stay green during reproduction; import, collection and test-authoring errors cannot qualify as defect failures. Replay requires the same failing IDs and signatures.
 
-The durable `status` is queued, running, review, approved, rejected or failed. `stage` identifies the finer-grained step. The worker runs one task at a time; the API allows a bounded waiting queue of four unfinished runs. There is no automatic retry. A retry creates a new record. Use one server process per data directory.
+SQLite tracks run status, availability, job attempts, lease expiry and heartbeats. The default capacity is four unfinished repairs with one running at a time. A job has up to three executions with exponential backoff. Jobs rebuild isolated snapshots on retry and revalidate the source review before inference. Shutdown lets the active jobs finish and leaves queued jobs for the next startup.
 
-Run creation, record updates and review decisions use transactions. Review uses `BEGIN IMMEDIATE` to check state and digest before committing the decision. The initial event writer assumes one engine worker; durable distributed coordination is a later milestone.
+Atomic transactions enforce admission, claim and review. Workers renew 30-second leases and fence writes with the claim token. An operating-system file lock prevents a second process from running the same job while the original process still holds it. Keep the data directory on a local filesystem and use the same concurrency setting across processes that share it. A worker will attempt to remove named containers from an expired execution before recovering it. Cancellation stops test subprocesses cooperatively and waits for an already-running provider call to return. GitHub publication is a separate explicit action.
 
 ## Modules
 
 | Module | Responsibility |
 |---|---|
 | `config.py` | Local .env parsing, server configuration and repository allowlist |
-| `api.py` | Local-only API, request validation, queue dispatch, review, downloads, metrics and UI assets |
+| `api.py` | Local-only API, request validation, queue submission, cancellation, review, downloads, metrics and UI assets |
+| `jobs.py` | Local workers, per-run process locks, job claims, heartbeats and graceful shutdown |
 | `engine.py` | Workflow and verification contract; never executes model-generated shell commands |
-| `intelligence.py` | Bounded Python-only snapshots, safe paths, AST symbols/imports and relevance ranking |
-| `proposals.py` | Strict structural output schema and local proposal type/size contract |
+| `intelligence.py` | Bounded Python snapshots, AST import and call graphs, test mapping and revision-aware ranking |
+| `proposals.py` | Proposal schemas and exact replacement or unified diff materialization |
 | `provenance.py` | Git/status/source fingerprints and checkout freshness validation |
 | `handoff.py` | Approved repair to base-pinned Git commit, bundle and evidence ZIP |
 | `publisher.py` | Explicit GitHub branch and draft PR publication from an approved Git handoff |
@@ -68,13 +71,13 @@ The backend configuration maps short IDs to reviewed local paths. A browser cann
 
 The repository inventory returns checkout metadata and readiness for registered IDs. The repair form and Settings reuse checks for Python source and test layout, model access, Linux Docker, and the local test image. Settings can also check read access to the configured GitHub base branch.
 
-Indexing uses Python `ast` and lexical term overlap. Ranked context is limited to 20 files and the selected provider's source budget. OpenAI proposes full-file edits and Ollama proposes exact text replacements. A proposal can change at most five existing production files. With a model-written regression, it also proposes one new `unittest` module.
+Indexing caches up to eight source revisions in each process. It ranks lexical and symbol matches alongside related imports, callers, callees and tests. Relationships are inferred statically from Python ASTs and miss dynamic dispatch. Model context is limited to 20 files and the selected provider's source budget. Default proposal formats are full-file edits for OpenAI and exact replacements for Ollama. The unified diff mode applies strict context and hunk ranges. Edits may target up to five reviewed production files. The worker checks the syntax and compares the materialized files with the expected snapshot before running the patch.
 
-`POST /api/source-preview` resolves the issue and returns the selected source, issue text and optional operator-supplied regression locally with `Cache-Control: no-store`. The review digest binds the provider, model, repository ID, snapshot identity, and input sent for inference. Run submission recomputes the digest, and the worker checks it again against its own snapshot before executing tests. The inference receipt records the digest and file paths under the existing provider record hash. With a supplied regression, the provider must return production edits only. The worker uses the reviewed test under its ordinary patch policy and four verification gates.
+`POST /api/source-preview` returns the selected source, issue text, repair policy and optional operator regression with `Cache-Control: no-store`. Its digest binds the provider, model, repository ID, source identity, repair policy and initial inference input. Submission and execution both revalidate it. Corrections can include bounded verification diagnostics and the fixed regression. Ollama corrections can also use an excerpt from the previous candidate diff.
 
 For GitHub issue URLs, the reader checks the configured GitHub target for the selected checkout before requesting the issue. It verifies the returned issue identity, requires the current URL for a transferred issue, and carries the canonical link in the source review. The draft publisher only references an issue whose repository and number match the verified record and the publication target.
 
-The original snapshot receives only the proposed new regression. The patched snapshot is copied from that state and receives production edits. Existing tests are unchanged in both. A third copy restores the original production edits after the patch passes; the same regression failures must return. Source identity includes the Git HEAD (when available), status digest, Python snapshot hash and per-file hashes. It captures supported Python content, not every binary or ignored non-Python file.
+The original snapshot receives the proposed regression. The harness records production calls from failing tests and uses named symbols in the issue as a relevance check for generated regressions. An accepted regression is frozen for later attempts. The patched snapshot preserves existing tests, and a third copy restores the original production source after the patch passes to confirm the same failures return. Git HEAD, status and file hashes bind supported Python source to the run. The independent evaluation runs separately authored acceptance tests against the original and repaired snapshots.
 
 ## Evidence
 
@@ -90,6 +93,8 @@ Evidence v2 also binds issue metadata, root-cause explanation, source revision a
 
 Evidence v3 adds the execution receipt. The worker resolves the configured Docker reference to a local SHA-256 image ID once and passes that ID to every gate. The receipt also records the architecture and test harness SHA-256. Demo receipts identify the local Python version. The worker checks the harness file before and after each gate. [Docker image inspection](https://docs.docker.com/reference/cli/docker/image/inspect/)
 
+Evidence v4 binds the complete candidate history. Request receipts record the model identity when reported, prompt template and input hashes, parameters, usage, response duration, stop reason, patch hash and verification result. Ollama records the installed model digest when available. OpenAI reserves estimated spend in SQLite before dispatch, including retry requests. [Ollama model listing](https://docs.ollama.com/api/tags)
+
 Local hashes detect accidental alteration and inconsistent artifacts. They do not establish externally verifiable authorship or resist an attacker who can rewrite the entire database and recompute the chain. The evidence directory and database contain source code and should be treated as private.
 
 ## API
@@ -99,8 +104,9 @@ Local hashes detect accidental alteration and inconsistent artifacts. They do no
 | GET | `/api/health` | Process readiness |
 | GET | `/api/config` | Non-secret capability state and repository IDs |
 | GET | `/api/fixtures` | Available curated cases |
-| GET / POST | `/api/runs` | List runs / enqueue one bounded attempt |
+| GET / POST | `/api/runs` | List or enqueue repairs. POST accepts an optional `Idempotency-Key` header |
 | GET | `/api/runs/{id}` | Run, events, diff, checks and integrity result |
+| POST | `/api/runs/{id}/cancel` | Cancel a queued or active repair using an empty JSON object |
 | POST | `/api/runs/{id}/review` | Exact-digest approval or rejection |
 | GET | `/api/runs/{id}/export/patch` | Unified diff |
 | GET | `/api/runs/{id}/export/evidence` | Full JSON record |

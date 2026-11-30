@@ -19,7 +19,8 @@ import type { Change, Check as TestCheck, Config, Fixture, InferenceProvider, Me
   Run, SourcePreview } from './types'
 
 type Page = 'runs' | 'benchmarks' | 'repositories' | 'settings' | 'guide'
-const statusNames: Record<string, string> = {queued: 'Queued', running: 'In progress', review: 'Ready for review', approved: 'Approved', rejected: 'Rejected', failed: 'Stopped'}
+const statusNames: Record<string, string> = {queued: 'Queued', running: 'In progress', cancelling: 'Cancelling', cancelled: 'Cancelled',
+  review: 'Ready for review', approved: 'Approved', rejected: 'Rejected', failed: 'Stopped'}
 const shortTime = (value: string) => new Date(value).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})
 const dateTime = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'})
 
@@ -112,6 +113,7 @@ export default function App() {
   const [filter, setFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)
+  const submission = useRef<{body: string; key: string} | null>(null)
   const selectedId = useRef(routeRunId)
   const announce = (message: string) => setNotice(message)
   useEffect(() => {
@@ -184,10 +186,24 @@ export default function App() {
   const start = async (body: unknown) => {
     setBusy(true)
     try {
-      const run = await api<Run>('/runs', body)
+      const serialized = JSON.stringify(body)
+      if (submission.current?.body !== serialized) submission.current = {body: serialized, key: crypto.randomUUID()}
+      const run = await api<Run>('/runs', body, submission.current.key)
+      submission.current = null
       setModal(false); await openRun(run); await refresh()
       announce('Repair queued. Follow the evidence as it is collected.')
     } catch (error) {announce((error as Error).message); throw error}
+    finally {setBusy(false)}
+  }
+  const cancel = async () => {
+    if (!selected) return
+    setBusy(true)
+    try {
+      const run = await api<Run>(`/runs/${selected.id}/cancel`, {})
+      if (selectedId.current === run.id) setSelected(run)
+      await refresh()
+      announce(run.status === 'cancelled' ? 'Repair cancelled.' : 'Cancellation requested.')
+    } catch (error) {announce((error as Error).message)}
     finally {setBusy(false)}
   }
   const review = async (decision: 'approve' | 'reject', note: string) => {
@@ -300,7 +316,7 @@ export default function App() {
         {page === 'runs' && routeRunId && !selected && <><button className="back-link" onClick={() => navigate('runs')}><ArrowLeft size={15} />All repairs</button>
           <div className="panel">{detailError ? <Empty icon={<CircleDot size={22} />} title="Repair unavailable">{detailError}</Empty>
             : <p className="loading-row" role="status"><LoaderCircle size={18} className="spin" />Loading repair evidence…</p>}</div></>}
-        {page === 'runs' && selected && selected.id === routeRunId && <RunDetail key={selected.id} run={selected} config={config} busy={busy} onBack={() => navigate('runs')} onReview={review} notify={announce} onRetry={() => {
+        {page === 'runs' && selected && selected.id === routeRunId && <RunDetail key={selected.id} run={selected} config={config} busy={busy} onBack={() => navigate('runs')} onReview={review} onCancel={cancel} notify={announce} onRetry={() => {
           if (selected.provider !== 'demo') setModal(selected)
           else void start({provider: 'demo', fixture_id: selected.fixture_id}).catch(() => {})
         }} />}
@@ -551,6 +567,8 @@ function SourceReview({preview}: {preview: SourcePreview}) {
   const {issue, supplied_regression: regression, untrusted_repository: files} = preview.input
   return <section className="source-review" aria-label="Data selected for inference">
     <p>{preview.provider === 'ollama' ? 'Local Ollama model' : 'OpenAI model'} <code>{preview.model}</code> will receive this issue and {files.length} Python {files.length === 1 ? 'file' : 'files'}{regression && ', along with the supplied regression test'}.</p>
+    {preview.repair_policy && <p>Up to {preview.repair_policy.attempts_per_execution} candidates per execution.
+      Retried requests can include verification diagnostics and the fixed regression.</p>}
     <p className="preview-regression"><strong>Regression author</strong> {regression ? 'Operator-supplied' : 'Model-written'}</p>
     <details open>
       <summary>Issue text</summary>
@@ -581,9 +599,10 @@ const detailViews = [
   {id: 'evidence', label: 'Evidence record', icon: Fingerprint},
 ] as const
 
-function RunDetail({run, config, busy, onBack, onReview, notify, onRetry}: {
+function RunDetail({run, config, busy, onBack, onReview, onCancel, notify, onRetry}: {
   run: Run; config: Config | null; busy: boolean; onBack: () => void;
-  onReview: (d: 'approve' | 'reject', note: string) => Promise<void>; notify: (s: string) => void; onRetry: () => void
+  onReview: (d: 'approve' | 'reject', note: string) => Promise<void>; onCancel: () => Promise<void>;
+  notify: (s: string) => void; onRetry: () => void
 }) {
   const [view, setView] = useState<(typeof detailViews)[number]['id']>('overview')
   const [file, setFile] = useState(0)
@@ -613,17 +632,21 @@ function RunDetail({run, config, busy, onBack, onReview, notify, onRetry}: {
       </div><div className="detail-status"><Status run={run} /><span><Clock3 size={13} />
         <time dateTime={run.created_at}>{dateTime.format(new Date(run.created_at))}</time></span>
         {run.duration_ms != null && <span>{duration(run.duration_ms)}</span>}
+        {run.retry_at && <span>Retry after <time dateTime={run.retry_at}>{shortTime(run.retry_at)}</time></span>}
       </div></div>
       {complete && <a className="button secondary" href={`/api/runs/${run.id}/export/review`}><ArrowDownToLine size={15} />Review package</a>}
+      {active(run) && <button className="button secondary" disabled={busy || run.status === 'cancelling'}
+        onClick={() => {void onCancel()}}><X size={15} />Cancel repair</button>}
     </div>
     <RepairSummary run={run} publicationStatus={publicationLabel(publication, blockedPublication, publicationPhase)} published={publication} />
     <GateSummary run={run} />
     {run.error && <div className="error-callout" role="alert"><XCircle size={19} /><div><b>{expectedBlock ? 'Incorrect patch blocked before approval' : 'Repair stopped'}</b><p>{run.error}</p>
       {expectedBlock && <p>The narrow regression passed, but the candidate changed existing behavior. Open Test evidence to inspect the failing baseline tests on the patched code.</p>}</div>
       <button className="button secondary" disabled={busy} onClick={onRetry}>Retry<ArrowRight size={14} /></button></div>}
-    {active(run) && <ol className="stage-bar" aria-label="Repair progress">{stages.map(([key, label], i) => {
-      const done = run.events.some(event => stages.findIndex(stage => stage[0] === event.stage) > i)
-      const ongoing = !done && key === run.stage
+    {run.status === 'running' && <ol className="stage-bar" aria-label="Repair progress">{stages.map(([key, label], i) => {
+      const currentStage = stages.findIndex(stage => stage[0] === run.stage)
+      const done = currentStage > i || run.stage === 'evidence'
+      const ongoing = key === run.stage
       return <li key={key} aria-current={ongoing ? 'step' : undefined} className={done ? 'stage done' : ongoing ? 'stage ongoing' : 'stage'}>
         <span>{done ? <Check size={13} /> : ongoing ? <LoaderCircle size={13} className="spin" /> : <Circle size={8} />}</span>{label}
         {i < stages.length - 1 && <ChevronRight size={12} aria-hidden="true" />}</li>
@@ -871,8 +894,23 @@ function EvidenceReceipt({run}: {run: Run}) {
         </>}</dl>
       <p>{run.provider === 'demo' ? 'No model request was made.' : run.provider === 'ollama'
         ? 'Inference ran on the local Ollama server with a token limit and timeout.'
-        : 'One request to OpenAI with a token limit and timeout.'}</p>
+        : 'OpenAI requests use the workspace spending limit and per-request token and time limits.'}</p>
     </section>
+    {!!run.repair_attempts?.length && <section className="receipt-card">
+      <div className="receipt-title"><Workflow size={16} /><h3>Repair attempts</h3></div>
+      {run.repair_attempts.map(attempt => <details key={attempt.number}>
+        <summary>Attempt {attempt.number} · {attempt.verification.replaceAll('_', ' ')}</summary>
+        {attempt.error && <p>{attempt.error}</p>}
+        <dl>
+          <div><dt>Job execution</dt><dd>{attempt.job_attempt}</dd></div>
+          {attempt.provider?.model_version && <div><dt>Model version</dt><dd>{attempt.provider.model_version}</dd></div>}
+          {attempt.provider?.duration_ms != null && <div><dt>Response time</dt><dd>{duration(attempt.provider.duration_ms)}</dd></div>}
+          {attempt.provider?.stop_reason && <div><dt>Stop reason</dt><dd>{attempt.provider.stop_reason}</dd></div>}
+          {attempt.patch_sha256 && <div><dt>Patch SHA-256</dt><dd><code>{attempt.patch_sha256}</code></dd></div>}
+        </dl>
+        {attempt.checks?.map(check => <p key={check.label}>{check.label} · {check.assessment?.reason}</p>)}
+      </details>)}
+    </section>}
     {run.execution_record && <ExecutionReceipt execution={run.execution_record} />}
   </div>
 }
