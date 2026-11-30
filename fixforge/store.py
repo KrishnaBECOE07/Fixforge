@@ -279,6 +279,8 @@ class Store:
     def reserve_cloud(self, request_id: str, cost: int, limit: int) -> None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if (lease := lease_context.get()) is not None:
+                self._owned(self._row(db, lease[0]))
             spent = db.execute("SELECT coalesce(sum(cost_microusd), 0) FROM cloud_reservations").fetchone()[0]
             if cost <= 0 or spent + cost > limit:
                 raise ValueError("OpenAI workspace spending limit reached. Increase the configured budget or select Ollama.")

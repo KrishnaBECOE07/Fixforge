@@ -36,7 +36,7 @@ export type Run = {
 }
 export type SourcePreview = {
   provider: InferenceProvider; model: string; sha256: string; issue_url?: string | null;
-  repair_policy?: {attempts_per_execution: number};
+  repair_policy?: {candidate_attempt_limit: number};
   input: {issue: {title: string; body: string}; supplied_regression?: string;
     untrusted_repository: {path: string; source: string}[]};
 }

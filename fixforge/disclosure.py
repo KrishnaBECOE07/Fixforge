@@ -65,7 +65,7 @@ def prepare_disclosure(settings: Settings, run: dict, files: dict[str, str],
                       source_identity_sha256=revision["identity_sha256"],
                       input=reviewed_input)
     if not legacy:
-        disclosure["repair_policy"] = {"version": 2, "attempts_per_execution": settings.repair_attempts,
+        disclosure["repair_policy"] = {"version": 2, "candidate_attempt_limit": settings.repair_attempts,
                                        "patch_format": settings.patch_format,
                                        "feedback": "verification diagnostics and a fixed regression"}
     return {**disclosure, "sha256": digest(disclosure)}

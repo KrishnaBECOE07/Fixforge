@@ -103,8 +103,10 @@ def test_openai_reservations_survive_restart_and_block_additional_requests(tmp_p
         request_proposal(settings)
     assert first.value.provider_record["stop_reason"] == "timeout"
     assert first.value.provider_record["reserved_microusd"] > settings.openai_budget_microusd // 2
-    with pytest.raises(ValueError, match="spending limit reached"):
+    with pytest.raises(ValueError, match="spending limit reached") as denied:
         request_proposal(replace(settings))
+    assert denied.value.provider_record["stop_reason"] == "budget_denied"
+    assert not denied.value.provider_record["dispatched"]
     assert calls == ["request"]
 
 

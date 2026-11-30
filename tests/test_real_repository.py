@@ -24,6 +24,7 @@ from fixforge.handoff import prepare_handoff
 from fixforge.sandbox import docker_available
 from fixforge.sandbox import run_tests as trusted_test_runner
 from fixforge.policy import REGRESSION_PATH
+from fixforge.providers import TransientProviderError
 from fixforge.publisher import _push_branch, run_git
 from fixforge.store import digest, verify_record
 from conftest import CLOUD_BUDGET
@@ -42,8 +43,9 @@ def pilot(tmp_path, monkeypatch, request):
     use_docker = mode == "docker"
     provider = "ollama" if mode.startswith("ollama") else "openai"
     supplied = mode.endswith("-supplied")
-    correction = mode in {"ollama-correction", "ollama-correction-supplied",
-                          "ollama-weak-regression", "ollama-unrelated", "ollama-exhausted"}
+    never_passes = mode in {"ollama-exhausted", "ollama-recovery-cap"}
+    correction = never_passes or mode in {"ollama-correction", "ollama-correction-supplied",
+                                          "ollama-weak-regression", "ollama-unrelated"}
     fixture = FIXTURES["payment-zero"]
     root = tmp_path / "pilot"
     (root / "tests").mkdir(parents=True)
@@ -92,8 +94,10 @@ def pilot(tmp_path, monkeypatch, request):
         sent = json.loads(payload["messages"][1]["content"])
         assert ("regression" in payload["format"]["required"]) == ("supplied_regression" not in sent)
         requests.append(payload["messages"][1]["content"])
+        if mode == "ollama-recovery-cap" and len(requests) == 2:
+            raise TransientProviderError("Local Ollama is temporarily unavailable.")
         replacement, candidate = fixture.replacement, dict(proposal)
-        if mode == "ollama-exhausted":
+        if never_passes:
             replacement = replacement.replace("return 0.0", "return missing_default")
         if len(requests) == 1:
             if mode.startswith("ollama-correction"):
@@ -107,7 +111,7 @@ def pilot(tmp_path, monkeypatch, request):
         else:
             assert correction
             feedback = sent["verification_feedback"]
-            if mode.startswith("ollama-correction") or mode == "ollama-exhausted":
+            if mode.startswith("ollama-correction") or never_passes:
                 assert feedback["stage"] == "verify" and feedback["exceptions"] == ["NameError"]
                 assert sent["supplied_regression"].rstrip("\n") == fixture.regression.rstrip("\n")
             else:
@@ -177,14 +181,15 @@ def pilot(tmp_path, monkeypatch, request):
             if run["status"] not in {"queued", "running"}:
                 break
             time.sleep(.05)
-        expected = "failed" if mode == "ollama-exhausted" else "review"
+        expected = "failed" if never_passes else "review"
         if run["status"] != expected:
             logs = "\n".join(f"{check['label']} ({check['runner']}, exit {check['exit_code']}, "
                              f"timed out: {check['timed_out']})\n{check['log'][-4000:]}" for check in run["checks"])
             pytest.fail(f"Repair status: {run['status']}. {run['error'] or 'Verification did not reach review.'}\n{logs}",
                         pytrace=False)
         assert (root / fixture.path).read_text() == fixture.original
-        assert len(requests) == (3 if mode == "ollama-exhausted" else 2 if correction else 1)
+        expected_requests = {"ollama-recovery-cap": 4, "ollama-exhausted": 3}
+        assert len(requests) == expected_requests.get(mode, 2 if correction else 1)
         assert json.loads(requests[0]) == disclosure["input"]
         assert run["provider_record"]["disclosure"] == {
             "sha256": disclosure["sha256"],
@@ -227,6 +232,15 @@ def test_persistent_bad_candidates_stop_at_the_correction_limit(pilot):
     assert run["status"] == "failed" and run["evidence"] is None
     assert [attempt["verification"] for attempt in run["repair_attempts"]] == ["failed"] * 3
     assert len({attempt["regression_sha256"] for attempt in run["repair_attempts"]}) == 1
+
+
+@pytest.mark.parametrize("pilot", ["ollama-recovery-cap"], indirect=True)
+def test_retrying_a_transient_request_preserves_the_remaining_candidate_limit(pilot):
+    _, _, run, _ = pilot
+    assert run["job_attempt"] == 2 and run["evidence"] is None
+    assert [attempt["verification"] for attempt in run["repair_attempts"]] == [
+        "failed", "transient_failure", "failed", "failed",
+    ]
 
 @pytest.mark.skipif(os.getenv("FIXFORGE_TEST_DOCKER") != "1", reason="requires a pre-pulled image and Linux Docker")
 @pytest.mark.parametrize("pilot", ["docker"], indirect=True)

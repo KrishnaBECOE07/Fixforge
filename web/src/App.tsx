@@ -567,7 +567,7 @@ function SourceReview({preview}: {preview: SourcePreview}) {
   const {issue, supplied_regression: regression, untrusted_repository: files} = preview.input
   return <section className="source-review" aria-label="Data selected for inference">
     <p>{preview.provider === 'ollama' ? 'Local Ollama model' : 'OpenAI model'} <code>{preview.model}</code> will receive this issue and {files.length} Python {files.length === 1 ? 'file' : 'files'}{regression && ', along with the supplied regression test'}.</p>
-    {preview.repair_policy && <p>Up to {preview.repair_policy.attempts_per_execution} candidates per execution.
+    {preview.repair_policy && <p>Up to {preview.repair_policy.candidate_attempt_limit} candidates per repair.
       Retried requests can include verification diagnostics and the fixed regression.</p>}
     <p className="preview-regression"><strong>Regression author</strong> {regression ? 'Operator-supplied' : 'Model-written'}</p>
     <details open>

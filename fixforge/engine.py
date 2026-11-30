@@ -198,10 +198,15 @@ class Engine:
         locked = run.get("locked_regression")
         regression = locked if locked is not None else supplied
         attempts = run.get("repair_attempts", [])
-        feedback, reproduction = None, None
         maximum = 1 if demo or "repair_policy" not in disclosure else self.settings.repair_attempts
+        used = sum(item["verification"] in {"failed", "passed"} or
+                   bool((item.get("provider") or {}).get("candidate_sha256")) for item in attempts)
+        if used >= maximum:
+            raise ValueError("The repair reached its candidate limit before verification completed.")
+        feedback = next((item["correction_feedback"] for item in reversed(attempts) if "correction_feedback" in item), None)
+        reproduction = None
 
-        for number in range(1, maximum + 1):
+        for number in range(used + 1, maximum + 1):
             stage = "plan"
             checks = [baseline]
             changes = []
@@ -220,7 +225,8 @@ class Engine:
                 if provider:
                     provider = {**provider, "verification": outcome, "patch_sha256": attempt["patch_sha256"]}
                     attempt["provider"] = provider
-                    receipts = [item["provider"] for item in attempts if item["provider"] and item["provider"].get("request_id")]
+                    receipts = [item["provider"] for item in attempts if item["provider"] and
+                                item["provider"].get("dispatched", bool(item["provider"].get("request_id")))]
                     usage = [item["usage"] for item in receipts if item.get("usage")]
                     summary = {**provider, "attempts": len(receipts),
                                "usage": {key: sum(item[key] for item in usage) for key in usage[0]} if usage else provider.get("usage")}
@@ -332,13 +338,14 @@ class Engine:
                 if hasattr(exc, "provider_record"):
                     attempt["provider"] = exc.provider_record
                 reason = failure_message(exc)
-                finish("transient_failure" if isinstance(exc, TRANSIENT_ERRORS) else "failed", reason)
-                if (isinstance(exc, TRANSIENT_ERRORS) or number == maximum
+                transient = isinstance(exc, TRANSIENT_ERRORS)
+                if (transient or number == maximum
                         or not isinstance(exc, (ValueError, SyntaxError))
                         or (stage == "plan" and not isinstance(exc, ProviderResponseError))
                         or (stage == "reproduce" and regression is not None)
                         or stage == "replay"
                         or "Test harness changed" in reason):
+                    finish("transient_failure" if transient else "failed", reason)
                     raise
                 failure_rows = (checks[-1].get("report") or {}).get("outcomes", {}).values()
                 exceptions = sorted({row.get("exception") for row in failure_rows
@@ -348,6 +355,8 @@ class Engine:
                     patch = "".join(change["diff"] for change in changes if change["kind"] == "modified")[:2000]
                     if not contains_credential(patch):
                         feedback["previous_patch_excerpt"] = patch
+                attempt["correction_feedback"] = feedback
+                finish("failed", reason)
                 continue
 
             finish("passed")

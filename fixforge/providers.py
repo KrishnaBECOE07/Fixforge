@@ -160,7 +160,7 @@ def _request_record(settings: Settings, disclosure: dict, request_input: dict, s
             "template_sha256": digest({"instructions": instructions, "schema": schema}),
             "input_sha256": digest(request_input), "parameters": parameters,
             "edit_format": edit_format, "duration_ms": None, "stop_reason": "in_progress",
-            "candidate_sha256": None}
+            "candidate_sha256": None, "dispatched": False}
 
 
 def _transport_failure(exc: ValueError, record: dict, started: float, stop_reason: str) -> None:
@@ -216,12 +216,17 @@ def propose_openai(settings: Settings, disclosure: dict, request_input: dict,
     # survive timeouts and backend crashes because those requests can still incur charges.
     estimate = ((len(body) + 4096) * settings.openai_input_microusd_per_million
                 + settings.max_output_tokens * settings.openai_output_microusd_per_million + 999_999) // 1_000_000
-    record["reserved_microusd"] = estimate
+    try:
+        Store(settings.data_dir).reserve_cloud(record["request_id"], estimate, settings.openai_budget_microusd)
+    except ValueError as error:
+        record["stop_reason"] = "budget_denied"
+        error.provider_record = record
+        raise
+    record.update(reserved_microusd=estimate, dispatched=True)
     if on_request is not None:
         on_request(record)
     started = time.monotonic()
     try:
-        Store(settings.data_dir).reserve_cloud(record["request_id"], estimate, settings.openai_budget_microusd)
         with urllib.request.urlopen(request, timeout=settings.provider_timeout_seconds) as response:
             result = read_provider_response(response)
     except urllib.error.HTTPError as exc:
@@ -329,6 +334,7 @@ def propose_ollama(settings: Settings, disclosure: dict, request_input: dict,
                              "unified_diff" if unified else "exact_replacement")
     record["model_metadata_sha256"] = digest(metadata) if metadata else None
     record["model_version"] = model_version
+    record["dispatched"] = True
     if on_request is not None:
         on_request(record)
     started = time.monotonic()
