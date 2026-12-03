@@ -85,9 +85,12 @@ def docker_image():
     return sandbox.resolve_docker_image("python:3.11-slim")[0]
 
 
-def run_fixture(workspace, image, code):
+def run_fixture(root, image, code):
+    # The pytest temporary root is private on Linux. Bind only a readable child.
+    workspace = root / "workload"
     tests = workspace / "tests"
-    tests.mkdir()
+    tests.mkdir(parents=True)
+    (tests / "__init__.py").touch()
     (tests / "test_boundary.py").write_text(code, encoding="utf-8")
     name = "fixforge-boundary-" + uuid.uuid4().hex[:12]
     scope = sandbox.test_control.set((name, lambda: None))

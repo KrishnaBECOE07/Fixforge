@@ -185,7 +185,7 @@ def acceptance_result(output: Path, case: Case, image: str, before: dict, run: d
     if not verify_record(run):
         raise InfrastructureFailure("evidence", "The workbench evidence failed its integrity check.")
     with TemporaryDirectory(prefix="h-", dir=output) as directory:
-        workspace = Path(directory)
+        workspace = Path(directory) / "patched"
         write_files(workspace, case.files)
         for change in run["files"]:
             if change["path"] != REGRESSION_PATH:
