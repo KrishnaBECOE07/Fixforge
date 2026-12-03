@@ -8,10 +8,12 @@ import time
 from pathlib import Path
 
 from .config import Settings
-from .disclosure import contains_credential, prepare_disclosure, require_review
+from .disclosure import (REVIEW_POLICY_VERSION, contains_credential, expand_reviewed_edits,
+                         prepare_disclosure, require_review)
 from .fixtures import FIXTURES
-from .intelligence import index_repository, is_test_path, legacy_disclosure_order, read_sources, safe_path
+from .intelligence import RepositoryIndex, is_test_path, read_sources, safe_path
 from .jobs import Worker
+from .legacy_index import legacy_disclosure_order
 from .policy import REGRESSION_PATH, regression_change, validate_production_edits
 from .providers import (OllamaModelUnavailable, OllamaUnavailable, ProviderResponseError, ProviderTimeoutError,
                         TransientProviderError, propose)
@@ -20,6 +22,7 @@ from .provenance import assert_source_current, capture_source, source_revision
 from .sandbox import SandboxUnavailable, harness_fingerprint, resolve_docker_image, run_tests, test_control
 from .store import JobStopped, Store, digest, issue_payload, now
 from .verification import assess_baseline, assess_patch, assess_replay, assess_reproduction
+from .workspace import discard_workspace, workspace_path
 
 
 FEEDBACK_EXCEPTIONS = {"AssertionError", "AttributeError", "IndexError", "KeyError", "NameError",
@@ -74,6 +77,11 @@ class Engine:
     def __init__(self, settings: Settings, store: Store):
         self.settings, self.store = settings, store
         self.worker = Worker(settings, store, self._run_job)
+        self.repository_index = RepositoryIndex()
+
+    def analyze_source(self, repository: Path | None, files: dict, issue: str, revision: dict) -> tuple[list, dict]:
+        key = str(repository.resolve()) if repository else "trusted-fixtures"
+        return self.repository_index.analyze(files, issue, revision_key=revision["identity_sha256"], repository_key=key)
 
     def execute(self, run_id: str) -> None:
         """Synchronous entry point for an individual queued repair."""
@@ -119,14 +127,13 @@ class Engine:
     def _execute(self, run_id: str, started: float) -> None:
         run = self.store.get(run_id)
         demo = run["provider"] == "demo"
-        root = self.settings.data_dir / "workspaces" / run_id
         job_attempt = run["job_attempt"]
-        if job_attempt > 1 or (root / "original").exists():
-            root = root.with_name(f"{run_id}-{job_attempt}")
+        root = workspace_path(self.settings.data_dir, run_id, job_attempt)
         original = root / "original"
         original.mkdir(parents=True)
         self.store.event(run_id, "index", "Mapping the repository",
                          "Building a bounded source snapshot and mapping Python symbols and dependencies.")
+        repository = None
         if demo:
             fixture = FIXTURES[run["fixture_id"]]
             files = {fixture.path: fixture.original, "tests/__init__.py": "",
@@ -142,14 +149,23 @@ class Engine:
             if repository is None:
                 raise ValueError("Repository is not in the server allowlist")
             files, revision = self._capture(repository, original)
+            if any(contains_credential(path) or contains_credential(source) for path, source in files.items()):
+                raise ValueError("A captured Python file contains a potential credential. Remove it before executing tests.")
         issue = run["title"] + " " + run["body"]
-        index = index_repository(files, issue, revision_key=revision["identity_sha256"])
+        index, index_receipt = self.analyze_source(repository, files, issue, revision)
         disclosure = None
         if not demo:
-            disclosure = self._disclose(run, files, index, revision)
-            if run.get("review_policy_version") is None and run.get("source_review_sha256") != disclosure["sha256"]:
-                disclosure = prepare_disclosure(self.settings, run, files, legacy_disclosure_order(index, files, issue),
-                                                revision, legacy=True)
+            version = run.get("review_policy_version")
+            if version == 2:
+                disclosure = prepare_disclosure(self.settings, run, files, legacy_disclosure_order(files, issue, version=2),
+                                                revision, policy_version=2)
+            elif version is None:
+                disclosure = prepare_disclosure(self.settings, run, files, legacy_disclosure_order(files, issue),
+                                                revision, policy_version=1)
+            elif version == REVIEW_POLICY_VERSION:
+                disclosure = self._disclose(run, files, index, revision)
+            else:
+                raise ValueError("The source review policy changed. Review the current context before starting.")
             require_review(run.get("source_review_sha256"), disclosure)
         harness_sha = harness_fingerprint()
         if demo:
@@ -188,10 +204,13 @@ class Engine:
         source_sha = digest(files)
         self.store.event(run_id, "baseline", "Checking the starting point",
                          f"Indexed {len(files)} files. Running the existing unittest suite before making changes.",
-                         index=index, source_sha256=source_sha, source_revision=revision, execution_record=execution)
+                         index=index, index_receipt=index_receipt, source_sha256=source_sha,
+                         source_revision=revision, execution_record=execution)
         baseline = execute_check(original, "Existing suite · original code")
         baseline["assessment"] = assess_baseline(baseline)
-        self.store.update(run_id, checks=[baseline])
+        if baseline.get("sandbox_profile"):
+            execution["sandbox_profile"] = baseline["sandbox_profile"]
+        self.store.update(run_id, checks=[baseline], execution_record=execution)
         if not baseline["assessment"]["accepted"]:
             raise ValueError(baseline["assessment"]["reason"])
 
@@ -208,10 +227,11 @@ class Engine:
         self.store.event(run_id, "evidence", "Sealing the verification record",
                          "Binding the source snapshot, exact patch, test output, attempts and event history.")
         current = self.store.get(run_id)
-        evidence = dict(version=4, generated_at=now(), source_sha256=source_sha,
+        evidence = dict(version=5, generated_at=now(), source_sha256=source_sha,
                         patch_sha256=digest(changes), checks_sha256=digest(checks),
                         source_revision_sha256=digest(revision), provider_record_sha256=digest(provider),
                         execution_record_sha256=digest(execution), repair_attempts_sha256=digest(attempts),
+                        repository_index_sha256=digest({"rows": index, "receipt": index_receipt}),
                         issue_sha256=digest(issue_payload(current)),
                         explanation_sha256=digest({"rationale": proposal["rationale"], "plan": proposal["plan"]}),
                         event_head=current["events"][-1]["hash"],
@@ -227,6 +247,7 @@ class Engine:
                                      "Event hashes detect accidental changes; they are not externally signed attestations.",
                                      "Static policy checks are heuristic, not a security proof."])
         evidence["manifest_sha256"] = digest(evidence)
+        discard_workspace(self.settings.data_dir, run_id, job_attempt)
         self.store.event(run_id, "review", "Ready for human review",
                          "Verification contracts passed. Review the diff and evidence before recording a decision.",
                          status="review", evidence=evidence,
@@ -294,13 +315,13 @@ class Engine:
                 self.store.update(run_id, allow_cancelling=True, repair_attempts=attempts)
                 self.store.checkpoint(run_id)
                 proposal = parse_proposal({k: v for k, v in raw.items() if k != "_provider"})
+                if not demo and any(contains_credential(content) for content in
+                                    [proposal["regression"], *(edit["content"] for edit in proposal["edits"])]):
+                    raise ValueError("The candidate contains a potential credential and cannot enter the test sandbox.")
                 attempt.update(rationale=proposal["rationale"], plan=proposal["plan"])
                 stage = "patch"
-                production = validate_production_edits(original, files, proposal["edits"])
-                if not demo:
-                    reviewed = {entry["path"] for entry in disclosure["input"]["untrusted_repository"]}
-                    if any(edit["path"] not in reviewed for edit in production):
-                        raise ValueError("The patch targets a file outside the reviewed model input.")
+                edits = proposal["edits"] if demo else expand_reviewed_edits(proposal["edits"], files, disclosure)
+                production = validate_production_edits(original, files, edits)
                 attempt["production_patch_sha256"] = digest(production)
                 stage = "reproduce"
                 if regression is not None and proposal["regression"] != regression:

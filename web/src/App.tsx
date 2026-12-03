@@ -569,6 +569,8 @@ function SourceReview({preview}: {preview: SourcePreview}) {
     <p>{preview.provider === 'ollama' ? 'Local Ollama model' : 'OpenAI model'} <code>{preview.model}</code> will receive this issue and {files.length} Python {files.length === 1 ? 'file' : 'files'}{regression && ', along with the supplied regression test'}.</p>
     {preview.repair_policy && <p>Up to {preview.repair_policy.candidate_attempt_limit} candidates per repair.
       Retried requests can include verification diagnostics and the fixed regression.</p>}
+    {preview.context_budget && <p>Reviewed input uses at most {preview.context_budget.input_token_upper_bound.toLocaleString()} tokens
+      of a {preview.context_budget.token_limit.toLocaleString()}-token budget.</p>}
     <p className="preview-regression"><strong>Regression author</strong> {regression ? 'Operator-supplied' : 'Model-written'}</p>
     <details open>
       <summary>Issue text</summary>
@@ -585,7 +587,7 @@ function SourceReview({preview}: {preview: SourcePreview}) {
       <pre tabIndex={0}><code>{regression}</code></pre>
     </details>}
     {files.map(file => <details key={file.path}>
-      <summary><code>{file.path}</code></summary>
+      <summary><code>{file.path}</code>{file.start_line && <span> · Lines {file.start_line}–{file.end_line}</span>}</summary>
       <pre tabIndex={0}><code>{file.source}</code></pre>
     </details>)}
   </section>
@@ -731,10 +733,23 @@ function Investigation({run, onCopy}: {run: Run; onCopy: (value: string) => Prom
     <aside className="investigation-aside">
       <section className="panel">
         <div className="panel-heading"><h2>Repository map</h2><Code2 size={17} /></div>
+        {run.index_receipt && <details className="aside-note">
+          <summary>Index v{run.index_receipt.version} · {run.index_receipt.parsed_files} parsed · {run.index_receipt.reused_files} reused</summary>
+          {Object.entries(run.index_receipt.changed_files).filter(([, files]) => files.length > 0).map(([kind, files]) =>
+            <p key={kind}>{kind[0].toUpperCase() + kind.slice(1)} · {files.join(', ')}</p>)}
+          {run.index_receipt.invalidated_dependencies.length > 0 &&
+            <p>Relinked dependencies · {run.index_receipt.invalidated_dependencies.join(', ')}</p>}
+        </details>}
         {run.index.length === 0 ? <p className="aside-note">{active(run) ? 'Source indexing starts when the worker picks up this run.' : 'No source symbols were recorded.'}</p>
           : run.index.map(entry => <div className="index-entry" key={entry.path}><div><FileCode2 size={14} /><b>{entry.path}</b><small>{entry.lines} lines</small></div>
-            {entry.symbols.map(symbol => <span key={`${symbol.name}-${symbol.line}`}><span className="symbol-type">{symbol.kind === 'class' ? 'C' : 'ƒ'}</span>
-              {symbol.name}<small>L{symbol.line}</small></span>)}
+            {entry.dependencies?.length ? <p>Imports · {entry.dependencies.join(', ')}</p> : null}
+            {entry.symbols.map(symbol => <details key={`${symbol.name}-${symbol.line}`}>
+              <summary>{symbol.qualified_name ?? symbol.name} <small>L{symbol.line}</small></summary>
+              {([['Calls', symbol.calls], ['Callers', symbol.callers], ['Tests', symbol.tests], ['Inherits', symbol.inherits]] as const)
+                .map(([label, references]) => references?.length
+                  ? <p key={label}>{label} · {references.map(ref => `${ref.path}${ref.symbol ? ` · ${ref.symbol}` : ''}`).join(', ')}</p>
+                  : null)}
+            </details>)}
           </div>)}
       </section>
     </aside>

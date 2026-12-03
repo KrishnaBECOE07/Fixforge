@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
 from .intelligence import read_sources, snapshot
+from .git_transport import git_environment
 from .store import digest, now
 
 
@@ -14,15 +16,31 @@ def git_state(root: Path, *, include_branch: bool = False) -> dict:
     if not shutil.which("git"):
         return dict(kind="directory", commit=None, dirty=None, git_status_sha256=None)
 
-    def git(*args: str) -> subprocess.CompletedProcess:
+    env = git_environment()
+    # Keep Git's checkout normalization settings, including Windows autocrlf.
+    # Hook, monitor, filter, and network execution are disabled separately.
+    env.pop("GIT_CONFIG_GLOBAL", None)
+    env.pop("GIT_CONFIG_NOSYSTEM", None)
+
+    def git(*args: str, overrides: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-                               "-C", str(root.resolve()), *args], capture_output=True, timeout=8, check=False)
+                               "-c", f"core.hooksPath={os.devnull}", *overrides,
+                               "-C", str(root.resolve()), *args], capture_output=True, env=env, timeout=8, check=False)
 
     try:
         if git("rev-parse", "--is-inside-work-tree").stdout.strip() != b"true":
             return dict(kind="directory", commit=None, dirty=None, git_status_sha256=None)
         head = git("rev-parse", "--verify", "HEAD")
-        status = git("status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", ".")
+        filters = git("config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge|required)$")
+        if filters.returncode not in {0, 1}:
+            raise ValueError("Could not inspect Git checkout filter configuration")
+        overrides = []
+        names = {key.rsplit(b".", 1)[0].decode("utf-8") for key in filters.stdout.split(b"\0") if key}
+        for name in sorted(names):
+            for option in ("clean=", "process=", "smudge=", "required=false"):
+                overrides.extend(("-c", f"{name}.{option}"))
+        status = git("status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=all",
+                     "--", ".", overrides=tuple(overrides))
         if status.returncode:
             raise ValueError("Could not capture Git checkout state")
         state = dict(kind="git", commit=head.stdout.decode().strip() if head.returncode == 0 else None,

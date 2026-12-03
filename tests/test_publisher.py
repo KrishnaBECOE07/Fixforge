@@ -1,11 +1,12 @@
 import io
 import json
 from urllib.parse import parse_qs, urlsplit
+from zipfile import ZipFile
 
 import pytest
 
 from fixforge.config import GitHubTarget, Settings
-from fixforge.publisher import check_publication_access, publish_repair
+from fixforge.publisher import _push_branch, check_publication_access, publish_repair
 
 
 BASE = "a" * 40
@@ -14,6 +15,17 @@ REPO = "owner/project"
 BRANCH = "codex/fixforge-123456789abc"
 RECEIPT = dict(run_id="123456789abc", base_commit=BASE, prepared_commit=HEAD, branch=BRANCH,
                evidence_manifest_sha256="c" * 64, patch_sha256="d" * 64)
+
+
+def test_publication_checks_bundle_size_before_invoking_git(tmp_path, monkeypatch):
+    package = tmp_path / "fixture.zip"
+    with ZipFile(package, "w") as archive:
+        archive.writestr("repair.bundle", b"synthetic bundle")
+    monkeypatch.setattr("fixforge.publisher.MAX_BUNDLE_BYTES", 8)
+    monkeypatch.setattr("fixforge.publisher.isolated_repository",
+                        lambda *args: pytest.fail("An oversized bundle reached Git"))
+    with pytest.raises(ValueError, match="bounded Git bundle"):
+        _push_branch(tmp_path, package, {}, GitHubTarget(REPO, "main"), "test-only")
 
 
 @pytest.fixture

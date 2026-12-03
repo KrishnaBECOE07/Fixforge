@@ -17,10 +17,10 @@ from pydantic import BaseModel, Field
 from . import __version__
 
 from .config import ROOT, InferenceProvider, Settings
-from .disclosure import prepare_disclosure, require_review
+from .disclosure import REVIEW_POLICY_VERSION, prepare_disclosure, require_review
 from .engine import Engine, review_markdown
 from .fixtures import FIXTURES
-from .intelligence import index_repository, read_sources
+from .intelligence import read_sources
 from .metrics import model_outcomes
 from .providers import check_ollama_model, check_openai_model, read_github_issue
 from .provenance import assert_source_current, capture_source, git_state
@@ -165,9 +165,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             files, revision = capture_source(repository)
             if require_tests:
                 require_test_layout(files)
-            index = index_repository(files, values["title"] + " " + values["body"],
-                                     revision_key=revision["identity_sha256"])
-            return prepare_disclosure(settings, {**values, "provider": provider}, files, index, revision)
+            index, receipt = engine.analyze_source(repository, files, values["title"] + " " + values["body"], revision)
+            return {**prepare_disclosure(settings, {**values, "provider": provider}, files, index, revision),
+                    "index_receipt": receipt}
         except (OSError, UnicodeError):
             raise HTTPException(422, "Could not read the registered Python source as UTF-8") from None
         except ValueError as exc:
@@ -199,6 +199,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "demo_available": True, "github_configured": bool(settings.github_token),
                 "github_publish_configured": publication_credentials_configured(settings),
                 "limits": {"context_chars": limits["context_chars"],
+                           "context_tokens": limits["context_tokens"],
                            "output_tokens": limits["output_tokens"],
                            "provider_timeout_seconds": limits["timeout_seconds"],
                            "attempts": settings.repair_attempts,
@@ -333,7 +334,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(409, str(exc)) from None
             values["source_review_sha256"] = data.source_review_sha256
             values["reviewed_model"] = disclosure["model"]
-            values["review_policy_version"] = 2
+            values["review_policy_version"] = REVIEW_POLICY_VERSION
         try:
             return store.create(provider=data.provider, idempotency_key=key, request_sha256=request_digest,
                                 capacity=settings.queue_capacity, **values)

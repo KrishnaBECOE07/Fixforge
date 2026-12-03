@@ -8,6 +8,7 @@ from fixforge.api import create_app
 from fixforge.config import Settings
 from fixforge.jobs import Worker, execution_lock
 from fixforge.store import Store, canonical, verify_record
+from fixforge.workspace import workspace_path
 
 
 def test_legacy_sqlite_runs_migrate_and_a_live_execution_lock_blocks_stale_recovery(tmp_path):
@@ -105,3 +106,26 @@ def test_transient_backoff_is_persisted_and_stops_at_the_attempt_limit(tmp_path)
             assert run["status"] == "failed" and run["retry_at"] is None
             assert run["error"] == "Temporary provider outage"
         assert verify_record(run)
+
+
+def test_startup_cleans_finished_workspace_and_preserves_an_active_execution(tmp_path):
+    settings = Settings(data_dir=tmp_path)
+    store = Store(tmp_path)
+    finished = store.create(provider="demo")["id"]
+    active = store.create(provider="demo")["id"]
+    store.update(finished, status="review")
+    store.update(active, status="running")
+    finished_path = workspace_path(tmp_path, finished, 1)
+    active_path = workspace_path(tmp_path, active, 1)
+    for path in (finished_path, active_path):
+        path.mkdir(parents=True)
+        (path / "snapshot.py").write_text("value = 7\n")
+    legacy = tmp_path / "workspaces" / "legacy"
+    legacy.mkdir()
+    worker = Worker(settings, store, lambda _: None)
+    with execution_lock(worker.lock_dir / active) as acquired:
+        assert acquired
+        worker.start()
+        worker.stop()
+    assert not finished_path.exists()
+    assert active_path.is_dir() and legacy.is_dir()

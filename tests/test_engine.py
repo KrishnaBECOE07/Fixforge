@@ -26,9 +26,9 @@ def test_real_fail_to_pass_workflow(setup_engine, fixture_id):
     assert all(run["evidence"]["contracts"].values())
     assert verify_record(run)
     fixture = FIXTURES[fixture_id]
-    assert (engine.settings.data_dir / "workspaces" / run["id"] / "original" / fixture.path).read_text() == fixture.original
-    assert (engine.settings.data_dir / "workspaces" / run["id"] / "patched" / fixture.path).read_text() == fixture.replacement
-    assert (engine.settings.data_dir / "workspaces" / run["id"] / "rollback" / fixture.path).read_text() == fixture.original
+    assert run["files"][0]["before"] == fixture.original
+    assert run["files"][0]["after"] == fixture.replacement
+    assert not any((engine.settings.data_dir / "workspaces" / "live").iterdir())
 
 
 def test_non_reproducing_regression_cannot_be_verified(setup_engine, monkeypatch):
@@ -108,13 +108,14 @@ def test_restart_recovers_incomplete_work_without_stale_evidence(setup_engine):
     assert store.get(run["id"])["status"] == "review"
 
 
-@pytest.mark.parametrize("target", ["issue", "revision", "provider", "explanation", "source_hash", "review_event", "execution", "attempt"])
+@pytest.mark.parametrize("target", ["issue", "revision", "provider", "explanation", "source_hash",
+                                    "review_event", "execution", "attempt", "index"])
 def test_manifest_binds_source_usage_and_runtime_metadata(setup_engine, target):
     engine, store = setup_engine
     run = create_fixture(store)
     engine.execute(run["id"])
     value = store.get(run["id"])
-    assert value["evidence"]["version"] == 4
+    assert value["evidence"]["version"] == 5
     if target == "issue":
         value["title"] = "different issue"
     elif target == "revision":
@@ -129,6 +130,8 @@ def test_manifest_binds_source_usage_and_runtime_metadata(setup_engine, target):
         value["execution_record"]["harness_sha256"] = "a" * 64
     elif target == "attempt":
         value["repair_attempts"][0]["verification"] = "edited"
+    elif target == "index":
+        value["index_receipt"]["invalidated_dependencies"].append("edited.py")
     else:
         value["events"].pop()
     assert not verify_record(value)

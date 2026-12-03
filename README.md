@@ -126,7 +126,7 @@ Run `python -m fixforge doctor` to check the model, registered checkout and Dock
 
 ## Bound inference requests
 
-Configure `FIXFORGE_MAX_OUTPUT_TOKENS` (256–16,000) and `FIXFORGE_MAX_CONTEXT_CHARS` (1,000–120,000) in `.env`. OpenAI defaults to 10,000 output tokens, 90,000 selected source characters and a 90-second request timeout (`FIXFORGE_PROVIDER_TIMEOUT_SECONDS`, 5–120). Ollama caps those budgets at 4,096 output tokens and 16,000 selected source characters, uses an 8,192-token context window and defaults to a 300-second timeout (`FIXFORGE_OLLAMA_TIMEOUT_SECONDS`, 5–600).
+Set `FIXFORGE_MAX_OUTPUT_TOKENS`, `FIXFORGE_MAX_CONTEXT_CHARS` and `FIXFORGE_MAX_CONTEXT_TOKENS` in `.env`. The source review shows the selected files or line ranges and a conservative token estimate for the serialized input. Ollama reserves room in its 8,192-token context window for provider instructions and generation. It caps generation at 4,096 output tokens and defaults to a 300-second request timeout. OpenAI defaults to 10,000 output tokens and a 90-second request timeout.
 
 AI repairs try up to three candidates per repair, including after recovery. Set `FIXFORGE_REPAIR_ATTEMPTS=2` for a shorter loop or `FIXFORGE_PATCH_FORMAT=unified_diff` to request exact unified hunks. Each candidate has its own receipt and verification result. Once a regression reliably reproduces the failure, later candidates use the same test. Compare repair quality using the [independent benchmark](examples/evaluation).
 

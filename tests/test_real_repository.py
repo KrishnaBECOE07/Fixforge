@@ -274,9 +274,8 @@ def test_supplied_regression_is_preserved_through_verification_and_export(pilot)
     assert len(run["checks"]) == 4
     assert all(check["assessment"]["accepted"] for check in run["checks"])
     regression = run["supplied_regression"]
-    workspace = settings.data_dir / "workspaces" / run["id"]
-    for snapshot in ("original", "patched", "rollback"):
-        assert (workspace / snapshot / REGRESSION_PATH).read_text() == regression
+    assert next(file for file in run["files"] if file["path"] == REGRESSION_PATH)["after"] == regression
+    assert not (settings.data_dir / "workspaces" / "live" / f"{run['id']}-{run['job_attempt']}").exists()
     assert not (root / REGRESSION_PATH).exists()
     exported = client.get(f"/api/runs/{run['id']}/export/patch").text
     assert exported.endswith("\\ No newline at end of file\n")

@@ -10,6 +10,18 @@ MAX_TESTS = 200
 ROOT_PREFIX = os.fspath(ROOT) + os.sep
 
 
+def verify_isolation(mode):
+    # This runs before adding any repository directory to Python's import path.
+    fields = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    required = {"Seccomp": "2", "NoNewPrivs": "1", "CapEff": "0000000000000000"}
+    if (os.getpid() != 1 or os.geteuid() != 65534 or os.getegid() != 65534
+            or any(fields.get(key, "").strip() != expected for key, expected in required.items())
+            or any(interface.name != "lo" for interface in Path("/sys/class/net").iterdir())
+            or any(not os.statvfs(path).f_flag & os.ST_RDONLY for path in ("/", "/workspace", "/harness.py"))
+            or (mode == "apparmor" and Path("/proc/self/attr/current").read_text().strip() != "docker-default (enforce)")):
+        raise SystemExit(78)
+
+
 class EvidenceResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -106,6 +118,11 @@ def test_ids(suite):
             yield test.id()
 
 
+if len(sys.argv) > 2 and sys.argv[2] == "--sandbox":
+    try:
+        verify_isolation(os.environ["FIXFORGE_ISOLATION"])
+    except (OSError, KeyError):
+        raise SystemExit(78) from None
 sys.path.insert(0, str(ROOT))
 suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_*.py")
 discovered = list(test_ids(suite))

@@ -12,6 +12,8 @@ from typing import Callable, Iterator
 from .config import Settings
 from .sandbox import cleanup_interrupted_tests
 from .store import LEASE_SECONDS, JobStopped, Store, lease_context
+from .intelligence import safe_path
+from .workspace import ATTEMPT_DIRECTORY, LIVE_WORKSPACES, discard_workspace
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +60,7 @@ class Worker:
 
     def start(self) -> None:
         self._stop.clear()
+        self._clean_finished_workspaces()
         self._threads = [threading.Thread(target=self._loop, name=f"fixforge-worker-{i}")
                          for i in range(self.settings.max_concurrent_jobs)]
         for thread in self._threads:
@@ -78,6 +81,31 @@ class Worker:
                 log.exception("FixForge worker could not access the queue")
             self._stop.wait(0.25)
 
+    def _clean_finished_workspaces(self) -> None:
+        try:
+            directory = safe_path(self.settings.data_dir, LIVE_WORKSPACES)
+            for path in directory.iterdir() if directory.is_dir() else ():
+                match = ATTEMPT_DIRECTORY.fullmatch(path.name)
+                if match is None:
+                    continue
+                run_id, attempt = match.groups()
+                with execution_lock(self.lock_dir / run_id) as acquired:
+                    if acquired:
+                        try:
+                            state = self.store.get(run_id)["status"]
+                        except KeyError:
+                            continue
+                        if state not in {"running", "cancelling"}:
+                            self._discard(run_id, int(attempt))
+        except (OSError, ValueError):
+            log.warning("Could not clean a finished FixForge workspace")
+
+    def _discard(self, run_id: str, attempt: int) -> None:
+        try:
+            discard_workspace(self.settings.data_dir, run_id, attempt)
+        except (OSError, ValueError):
+            log.warning("Could not remove the disposable workspace for run %s", run_id)
+
     def work_once(self, run_id: str | None = None) -> bool:
         for candidate in self.store.dispatchable(run_id):
             if self._stop.is_set():
@@ -86,8 +114,11 @@ class Worker:
                 if not acquired or self._stop.is_set():
                     continue
                 run = self.store.get(candidate)
-                if run["status"] in {"running", "cancelling"} and run["provider"] != "demo":
-                    cleanup_interrupted_tests(candidate, run.get("job_attempt", 0))
+                attempt = run.get("job_attempt", 0)
+                if attempt and run["provider"] != "demo":
+                    cleanup_interrupted_tests(candidate, attempt)
+                if run["status"] in {"running", "cancelling"}:
+                    self._discard(candidate, attempt)
                 if self._stop.is_set():
                     break
                 token = self.store.claim(candidate, self.settings.max_concurrent_jobs)
@@ -97,6 +128,7 @@ class Worker:
         return False
 
     def _run(self, run_id: str, token: str) -> None:
+        attempt = self.store.get(run_id)["job_attempt"]
         finished = threading.Event()
 
         def renew():
@@ -116,6 +148,7 @@ class Worker:
         except JobStopped:
             pass
         finally:
+            self._discard(run_id, attempt)
             lease_context.reset(scope)
             finished.set()
             heartbeat.join()

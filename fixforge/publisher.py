@@ -17,6 +17,7 @@ from .handoff import approved_base, prepare_handoff, repair_branch
 from .provenance import assert_source_current
 from .store import digest
 
+MAX_BUNDLE_BYTES = 16 * 1024**2
 
 class GitHubAPI:
     def __init__(self, target: GitHubTarget, token: str):
@@ -203,7 +204,13 @@ def _publication(pull: dict, target: GitHubTarget, receipt: dict, marker: str, *
 def _push_branch(repository: Path, package: Path, receipt: dict, target: GitHubTarget, token: str) -> None:
     try:
         with ZipFile(package) as archive:
-            bundle = archive.read("repair.bundle")
+            entries = [member for member in archive.infolist() if member.filename == "repair.bundle"]
+            if len(entries) != 1 or not 0 < entries[0].file_size <= MAX_BUNDLE_BYTES:
+                raise ValueError("The approved package must contain exactly one bounded Git bundle.")
+            with archive.open(entries[0]) as member:
+                bundle = member.read(MAX_BUNDLE_BYTES + 1)
+            if len(bundle) != entries[0].file_size:
+                raise ValueError("The approved Git bundle has an unexpected size.")
     except (BadZipFile, KeyError, OSError):
         raise ValueError("Could not read the approved Git bundle") from None
     if hashlib.sha256(bundle).hexdigest() != receipt["bundle_sha256"]:

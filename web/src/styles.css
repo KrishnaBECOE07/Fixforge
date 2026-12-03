@@ -645,9 +645,10 @@ main { max-width: var(--page-width); margin-inline: auto; padding: 30px var(--gu
 .event-hash { display: inline-flex; align-items: center; gap: 5px; margin-top: 3px; padding: 3px 2px; font-family: var(--mono); }
 .event-hash:hover { color: var(--accent); }
 .index-entry { padding: 11px 19px; border-top: 1px solid var(--border); color: var(--text); font-size: 12px; }
-.index-entry > div, .index-entry > span { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
-.index-entry > div > svg, .index-entry .symbol-type { color: var(--accent); }
-.index-entry > span { margin-top: 6px; padding-left: 14px; font-family: var(--mono); font-size: 11px; }
+.index-entry > div { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
+.index-entry > div > svg { color: var(--accent); }
+.index-entry details { margin-top: 6px; padding-left: 14px; font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+.index-entry p, .aside-note p { color: var(--muted); overflow-wrap: anywhere; margin: 5px 0; }
 .index-entry small { margin-left: auto; color: var(--muted); white-space: nowrap; }
 .aside-note { padding: 0 19px 16px; color: var(--muted); font-size: 12px; }
 

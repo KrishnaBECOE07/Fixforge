@@ -12,7 +12,13 @@ FixForge v0.2 is a single-user loopback development application. It is not a hos
 
 ## Docker runner
 
-Real runs use a pre-pulled image with `--pull=never`, non-root UID, no network, read-only root and source mounts, all capabilities dropped, no-new-privileges, a temporary limited `/tmp`, 64-process / 256 MB / one-CPU limits, and a 30-second test timeout. The immutable test harness is mounted outside the source tree. The Docker socket is never mounted inside the workload. Timeouts attempt to remove the named container as well as terminating the CLI. Output is continuously drained and only a bounded 256 KB tail is retained. Structured test outcomes are stored separately from the human-readable transcript. A report missing from the retained tail cannot pass verification.
+Real runs require a local Linux Docker daemon using a Unix socket or Windows named pipe. The runner requires seccomp and Docker CPU, memory, swap and PID controls. It applies Docker's enforcing AppArmor profile where the daemon advertises AppArmor. Before importing repository code, the harness checks UID and GID 65534, its private PID namespace, loopback-only interfaces, read-only mounts, seccomp, empty effective capabilities and no-new-privileges. [Docker seccomp](https://docs.docker.com/engine/security/seccomp/) · [Docker AppArmor](https://docs.docker.com/engine/security/apparmor/)
+
+The workload has one CPU, 256 MiB RAM with swap disabled, 64 PIDs and a 30-second deadline. Networking and shared memory IPC are disabled. Only the bounded 32 MiB scratch mount is intended for regular file writes. The image must be pre-pulled and must declare no volumes. The workload gets a minimal environment, and the source and harness are mounted read-only. Docker credentials and its socket stay on the control-plane side. Logs are capped at 1 MiB on the daemon and a 256 KB tail in the evidence. The runner terminates timed-out workloads and removes their containers and volumes.
+
+Snapshots include bounded, regular Python files. Symlinks, junctions, hard links, hidden files, Git metadata, documentation, archives, and dependency manifests stay outside the workload. The engine screens captured source and candidate edits for recognizable credentials. The supported repair runtime uses the standard library and starts from the configured, trusted Python image. Dependency preparation, when needed by the operator, happens outside the workload.
+
+FixForge disables Git hooks and executable checkout filters for its inspection and handoff operations. Publication reads a single size-bounded Git bundle from an approved local package, verifies its digest, and imports it in a disposable bare repository. The runner does not extract repository archives.
 
 These restrictions reduce the impact of mistakes; containers share a kernel and are not a complete boundary against malicious code. A hostile repository may tamper with Python internals, test discovery or output. Before a shared service, introduce stronger isolation, report collection outside the workload, pinned image digests, dedicated ephemeral workers and independent security review.
 
@@ -24,9 +30,9 @@ The launch command permits loopback binding only. The API validates Host against
 
 ## Data and retention
 
-`.fixforge/` contains snapshots, diffs, issue content, test logs, review notes and an SQLite database. `.env` contains credentials. Both are ignored by Git. AI repairs require a local review of the exact issue text, selected source and any supplied regression. FixForge blocks common credential formats and some literal secret assignments. The check can miss credentials and other sensitive data. The operator can remove flagged content and request a fresh preview. The Ollama adapter connects directly to loopback, rejects models listed as remote, and uses Ollama with cloud features disabled in the documented setup. OpenAI receives the reviewed context over HTTPS with `store=false`. Provider account and retention policies still apply.
+`.fixforge/` contains diffs, issue content, test logs, review notes and an SQLite database. `.env` contains credentials. Both are ignored by Git. AI repairs require a local review of the exact issue text, selected source and any supplied regression. FixForge detects common credential formats and some literal secret assignments. Credentials may also appear in forms the scanner cannot identify. The Ollama adapter connects directly to loopback and rejects models listed as remote. Cloud inference uses the separate opt-in OpenAI configuration.
 
-No automatic deletion policy is implemented. The operator manages local data. Do not put `.fixforge` into public sync or artifact storage. Snapshots accumulate; quotas and retention are planned. The default project folder may itself be synced by the operator's filesystem provider; set `FIXFORGE_DATA_DIR` outside synced storage for private work.
+The worker deletes the new disposable execution snapshots and sweeps finished or recovered workspaces under its lease lock. Evidence, patch content, and legacy snapshots remain local data managed by the operator. Set `FIXFORGE_DATA_DIR` outside synced storage for private work.
 
 ## Known limitations
 
@@ -35,8 +41,7 @@ No automatic deletion policy is implemented. The operator manages local data. Do
 - Failure classification rejects collection/import/environment and test-authoring errors as defect evidence. This is conservative, not a causal or semantic correctness proof. In-process Python tests can still tamper with Python internals; shared hostile workloads need stronger report isolation.
 - Git and content checks observe state at capture, evidence sealing, approval and publication. The draft API can race a base update. FixForge checks the returned base and reports a mismatch for human review.
 - Evidence uses local hashes, not cryptographic signatures or external timestamping.
-- One local server/worker is assumed. Durable task leases, multi-process concurrency and authenticated users are not implemented.
-- Model/network errors are not retried. Restarted incomplete work is marked failed.
+- SQLite leases and local process locks coordinate workers on one machine. Authentication and shared hostile-workload isolation are outside the local deployment model.
 - No arbitrary package installation or test command selection is supported.
 - No production security guarantees are made from passing unit tests or Docker flag inspection.
 

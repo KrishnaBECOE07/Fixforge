@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 InferenceProvider = Literal["openai", "ollama"]
 DEFAULT_OLLAMA_MODEL = "qwen3:4b"
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
+OLLAMA_CONTEXT_TOKENS = 8192
 
 
 def ollama_endpoint(value: str) -> str:
@@ -60,6 +61,7 @@ class Settings:
     github_token: str = ""
     repositories: dict[str, Path] | None = None
     max_context_chars: int = 90_000
+    max_context_tokens: int = 24_000
     max_output_tokens: int = 10_000
     provider_timeout_seconds: int = 90
     inference_provider: InferenceProvider = "ollama"
@@ -88,6 +90,7 @@ class Settings:
         if self.inference_provider not in {"openai", "ollama"}:
             raise ValueError("FIXFORGE_INFERENCE_PROVIDER must be openai or ollama")
         for name, low, high in (("max_context_chars", 1000, 120_000),
+                                ("max_context_tokens", 256, 100_000),
                                 ("max_output_tokens", 256, 16_000),
                                 ("provider_timeout_seconds", 5, 120),
                                 ("ollama_timeout_seconds", 5, 600),
@@ -114,10 +117,13 @@ class Settings:
 
     def inference_limits(self, provider: InferenceProvider) -> dict[str, int]:
         if provider == "ollama":
+            output = min(self.max_output_tokens, 4096)
             return dict(context_chars=min(self.max_context_chars, 16_000),
-                        output_tokens=min(self.max_output_tokens, 4096),
+                        context_tokens=min(self.max_context_tokens, OLLAMA_CONTEXT_TOKENS - output - 1500),
+                        output_tokens=output,
                         timeout_seconds=self.ollama_timeout_seconds)
-        return dict(context_chars=self.max_context_chars, output_tokens=self.max_output_tokens,
+        return dict(context_chars=self.max_context_chars, context_tokens=self.max_context_tokens,
+                    output_tokens=self.max_output_tokens,
                     timeout_seconds=self.provider_timeout_seconds)
 
     @classmethod
@@ -140,6 +146,7 @@ class Settings:
             github_token=os.getenv("GITHUB_TOKEN", ""),
             repositories={k: Path(v).resolve() for k, v in repos.items()},
             max_context_chars=int(os.getenv("FIXFORGE_MAX_CONTEXT_CHARS", "90000")),
+            max_context_tokens=int(os.getenv("FIXFORGE_MAX_CONTEXT_TOKENS", "24000")),
             max_output_tokens=int(os.getenv("FIXFORGE_MAX_OUTPUT_TOKENS", "10000")),
             provider_timeout_seconds=int(os.getenv("FIXFORGE_PROVIDER_TIMEOUT_SECONDS", "90")),
             inference_provider=os.getenv("FIXFORGE_INFERENCE_PROVIDER", "ollama"),

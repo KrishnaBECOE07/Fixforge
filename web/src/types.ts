@@ -10,6 +10,9 @@ export type Change = {path: string; before: string; after: string; diff: string;
 export type InferenceProvider = 'openai' | 'ollama'
 type AttemptReceipt = {model: string; model_version?: string | null; prompt_version?: string;
   duration_ms?: number | null; stop_reason?: string}
+type SymbolReference = {path: string; symbol: string}
+type IndexReceipt = {version: number; parsed_files: number; reused_files: number; relinked_files: number;
+  changed_files: Record<'added' | 'modified' | 'removed', string[]>; invalidated_dependencies: string[]}
 export type Run = {
   id: string; title: string; body: string; repo: string; number: number | null; provider: 'demo' | InferenceProvider;
   created_at: string; updated_at: string; status: string; stage: string; error: string | null;
@@ -21,7 +24,10 @@ export type Run = {
     patch_sha256?: string | null; provider?: AttemptReceipt | null; checks?: Check[]}[];
   events: {seq: number; at: string; stage: string; title: string; detail: string; hash: string}[];
   checks: Check[]; files: Change[]; rationale?: string; plan?: string[]; integrity_valid?: boolean;
-  index: {path: string; symbols: {name: string; line: number; kind: string}[]; imports: string[]; lines: number; relevance: number}[];
+  index: {path: string; symbols: {name: string; line: number; kind: string; qualified_name?: string;
+    callers?: SymbolReference[]; calls?: SymbolReference[]; tests?: SymbolReference[]; inherits?: SymbolReference[]}[];
+    imports: string[]; dependencies?: string[]; lines: number; relevance: number}[];
+  index_receipt?: IndexReceipt;
   source_revision?: {kind: string; commit: string | null; dirty: boolean | null; file_count: number;
     identity_sha256: string; captured_at: string};
   provider_record?: {model: string; attempts: number; usage: {input_tokens: number; output_tokens: number; total_tokens: number} | null;
@@ -37,8 +43,9 @@ export type Run = {
 export type SourcePreview = {
   provider: InferenceProvider; model: string; sha256: string; issue_url?: string | null;
   repair_policy?: {candidate_attempt_limit: number};
+  context_budget?: {token_limit: number; input_token_upper_bound: number};
   input: {issue: {title: string; body: string}; supplied_regression?: string;
-    untrusted_repository: {path: string; source: string}[]};
+    untrusted_repository: {path: string; source: string; start_line?: number; end_line?: number}[]};
 }
 export type ReadinessCheck = {status: 'ready' | 'blocked' | 'skipped'; detail: string; hint?: string}
 export type Readiness = {checks: Record<'repository' | 'model' | 'docker' | 'image', ReadinessCheck>}

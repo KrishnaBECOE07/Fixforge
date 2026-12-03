@@ -10,16 +10,15 @@ import uuid
 from typing import Callable
 from urllib.parse import quote, urlsplit
 
-from .config import DEFAULT_OLLAMA_ENDPOINT, Settings, ollama_endpoint
-from .disclosure import contains_credential, require_review
+from .config import DEFAULT_OLLAMA_ENDPOINT, OLLAMA_CONTEXT_TOKENS, Settings, ollama_endpoint
+from .disclosure import contains_credential, fit_correction, input_size, require_review
 from .fixtures import FIXTURES
 from .proposals import EditMatchError, output_schema, parse_diff_proposal, parse_exact_proposal, parse_proposal
 from .store import Store, digest, now
 
 MAX_RESPONSE_BYTES = 512_000
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 TEMPORARY_HTTP = {408, 429, 500, 502, 503, 504}
-OLLAMA_CONTEXT_TOKENS = 8192
 
 
 class ProviderResponseError(ValueError):
@@ -128,6 +127,8 @@ def propose(settings: Settings, run: dict, disclosure: dict | None,
         request_input["supplied_regression"] = fixed_regression
     if feedback is not None:
         request_input["verification_feedback"] = feedback
+    if disclosure.get("context_budget") and (feedback is not None or fixed_regression is not None):
+        request_input = fit_correction(request_input, disclosure["context_budget"]["token_limit"])
     if run["provider"] == "ollama":
         return propose_ollama(settings, disclosure, request_input, on_request)
     return propose_openai(settings, disclosure, request_input, on_request)
@@ -168,12 +169,24 @@ def parse_response_proposal(output: str, record: dict, supplied_regression: str 
 
 def _request_record(settings: Settings, disclosure: dict, request_input: dict, schema: dict,
                     instructions: str, parameters: dict, edit_format: str) -> dict:
-    return {**provider_record(settings, None, disclosure), "request_id": uuid.uuid4().hex,
+    record = {**provider_record(settings, None, disclosure), "request_id": uuid.uuid4().hex,
             "requested_at": now(), "model_version": None, "prompt_version": PROMPT_VERSION,
             "template_sha256": digest({"instructions": instructions, "schema": schema}),
             "input_sha256": digest(request_input), "parameters": parameters,
             "edit_format": edit_format, "duration_ms": None, "stop_reason": "in_progress",
             "candidate_sha256": None, "dispatched": False}
+    if disclosure.get("context_budget"):
+        record["context_budget"] = {"token_limit": disclosure["context_budget"]["token_limit"],
+                                    "input_token_upper_bound": input_size(request_input),
+                                    "paths": [entry["path"] for entry in request_input["untrusted_repository"]]}
+    return record
+
+
+def excerpt_instructions(request_input: dict) -> str:
+    if any("start_line" in entry for entry in request_input["untrusted_repository"]):
+        return ("An entry with start_line and end_line contains only that reviewed range. Edits replace only its "
+                "source text. Use line 1 as the first line of the excerpt for diff hunks. Preserve its boundary newline.\n")
+    return ""
 
 
 def _transport_failure(exc: ValueError, record: dict, started: float, stop_reason: str) -> None:
@@ -211,7 +224,8 @@ def propose_openai(settings: Settings, disclosure: dict, request_input: dict,
     settings.require_openai_budget()
     regression = request_input.get("supplied_regression")
     unified = settings.patch_format == "unified_diff"
-    instructions = proposal_instructions(regression, unified_diff=unified, correction="verification_feedback" in request_input)
+    instructions = (proposal_instructions(regression, unified_diff=unified, correction="verification_feedback" in request_input)
+                    + excerpt_instructions(request_input))
     schema = output_schema(production_only=regression is not None, unified_diff=unified)
     payload = dict(model=disclosure["model"], store=False, instructions=instructions,
                    input=json.dumps(request_input),
@@ -351,9 +365,10 @@ def propose_ollama(settings: Settings, disclosure: dict, request_input: dict,
     limits = settings.inference_limits("ollama")
     regression = held_regression if held_regression is not None else request_input.get("supplied_regression")
     unified = settings.patch_format == "unified_diff"
-    instructions = proposal_instructions(regression, exact_edits=not unified, unified_diff=unified,
-                                         correction="verification_feedback" in request_input,
-                                         production_only=held_regression is not None)
+    instructions = (proposal_instructions(regression, exact_edits=not unified, unified_diff=unified,
+                                          correction="verification_feedback" in request_input,
+                                          production_only=held_regression is not None)
+                    + excerpt_instructions(request_input))
     schema = output_schema(production_only=regression is not None, exact_edits=not unified, unified_diff=unified)
     payload = dict(model=model, stream=False,
                    format=schema,

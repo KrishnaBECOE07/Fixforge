@@ -20,6 +20,7 @@ def git_environment() -> dict[str, str]:
 def run_git(cwd: Path, *args: str, env: dict[str, str], data: bytes | None = None) -> bytes:
     try:
         result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.longpaths=true",
+                                 "-c", f"core.hooksPath={os.devnull}",
                                  "-C", str(cwd), *args],
                                 input=data, capture_output=True, env=env, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):

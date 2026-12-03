@@ -361,4 +361,8 @@ def _verify_record(run: dict) -> bool:
                 return False
         if evidence.get("version", 1) >= 4 and digest(run.get("repair_attempts")) != evidence.get("repair_attempts_sha256"):
             return False
+        if evidence.get("version", 1) >= 5 and digest({
+            "rows": run.get("index"), "receipt": run.get("index_receipt")
+        }) != evidence.get("repository_index_sha256"):
+            return False
     return True

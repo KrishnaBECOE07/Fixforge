@@ -71,7 +71,9 @@ The backend configuration maps short IDs to reviewed local paths. A browser cann
 
 The repository inventory returns checkout metadata and readiness for registered IDs. The repair form and Settings reuse checks for Python source and test layout, model access, Linux Docker, and the local test image. Settings can also check read access to the configured GitHub base branch.
 
-Indexing caches up to eight source revisions in each process. It ranks lexical and symbol matches alongside related imports, callers, callees and tests. Relationships are inferred statically from Python ASTs and miss dynamic dispatch. Model context is limited to 20 files and the selected provider's source budget. Default proposal formats are full-file edits for OpenAI and exact replacements for Ollama. The unified diff mode applies strict context and hunk ranges. Edits may target up to five reviewed production files. The worker checks the syntax and compares the materialized files with the expected snapshot before running the patch.
+Indexing caches up to eight checkouts per process. Each revision receipt records the index version, changed paths, reused AST facts and relinked dependencies. The dependency graph follows module imports, re-exports, class inheritance, statically resolvable calls and related tests. Changed Python files are reparsed, while dependent edges are relinked and unaffected edges are reused. Dynamic dispatch can escape static resolution.
+
+Context selection prioritizes matching symbols, their callers and dependencies, and related tests. It sends whole files or reviewed line ranges under both the character ceiling and a conservative serialized-input token budget. The model can edit only reviewed production files or line ranges. For an excerpt, exact replacements, full-text proposals and unified hunks are applied against that excerpt, then spliced into the original source. The worker verifies source identity, syntax and the final materialized snapshot.
 
 `POST /api/source-preview` returns the selected source, issue text, repair policy and optional operator regression with `Cache-Control: no-store`. Its digest binds the provider, model, repository ID, source identity, repair policy and initial inference input. Submission and execution both revalidate it. Corrections can include bounded verification diagnostics and the fixed regression. Ollama corrections can also use an excerpt from the previous candidate diff.
 
@@ -97,6 +99,7 @@ Evidence v3 adds the execution receipt. The worker resolves the configured Docke
 
 Evidence v4 binds the complete candidate history. Request receipts record the model identity when reported, prompt template and input hashes, parameters, usage, response duration, stop reason, patch hash and verification result. Ollama records the installed model digest when available. OpenAI reserves estimated spend in SQLite before dispatch, including retry requests. [Ollama model listing](https://docs.ollama.com/api/tags)
 
+Evidence v5 binds the repository index and change receipt. Docker execution records include the enforced sandbox profile. Disposable snapshots are removed before review. The evidence retains the material needed for local review and Git handoff.
 Local hashes detect accidental alteration and inconsistent artifacts. They do not establish externally verifiable authorship or resist an attacker who can rewrite the entire database and recompute the chain. The evidence directory and database contain source code and should be treated as private.
 
 ## API

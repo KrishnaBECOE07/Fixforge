@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from fixforge.config import Settings
-from fixforge.disclosure import prepare_disclosure, require_review
+from fixforge.disclosure import REVIEW_POLICY_VERSION, prepare_disclosure, require_review
 from fixforge.engine import Engine
 from fixforge.intelligence import index_repository, read_sources, safe_path, snapshot
 from fixforge.policy import REGRESSION_PATH
@@ -94,7 +94,7 @@ class BenchmarkEngine(Engine):
             return existing
         values = {"provider": "ollama", "repository_id": case_id, "repo": case_id, "number": None,
                   "fixture_id": None, "title": case.title, "body": case.issue, "tags": ["benchmark"],
-                  "review_policy_version": 2, "reviewed_model": self.settings.ollama_model}
+                  "review_policy_version": REVIEW_POLICY_VERSION, "reviewed_model": self.settings.ollama_model}
         if self.configuration.regression in {"operator", "held_out_example"}:
             values["supplied_regression"] = case.example_test
         files, revision = self._capture(repository)
