@@ -80,18 +80,20 @@ def docker_security_profile(env: dict[str, str]) -> dict:
             "pids": 64, "tmpfs_mib": 32, "timeout_seconds": TEST_TIMEOUT}
 
 
-IMAGE_FORMAT = "{{.Id}} {{.Os}} {{.Architecture}} {{json .Config.Volumes}}"
-
-
 def resolve_docker_image(reference: str) -> tuple[str, str]:
     """Resolve the configured local tag or digest once, before running any tests."""
     if not reference or reference.startswith("-") or any(char.isspace() for char in reference):
         raise ValueError("Configure a valid local Docker image in FIXFORGE_SANDBOX_IMAGE")
     env = runner_env()
     pin_local_daemon(env)
+    return inspect_image(reference, env)
+
+
+def inspect_image(reference: str, env: dict[str, str]) -> tuple[str, str]:
+    """Read the configuration object, including optional keys omitted by older APIs."""
     try:
         result = subprocess.run(
-            ["docker", "image", "inspect", "--format", IMAGE_FORMAT, reference],
+            ["docker", "image", "inspect", "--format", "{{json .}}", reference],
             capture_output=True, text=True, timeout=8, check=False, env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -103,12 +105,22 @@ def resolve_docker_image(reference: str) -> tuple[str, str]:
         )):
             raise SandboxUnavailable("The Linux Docker engine is temporarily unavailable.")
         raise ValueError("Sandbox image is unavailable locally. Check Docker and pre-pull the configured image.")
-    fields = result.stdout.strip().split(maxsplit=3)
-    if len(fields) < 3 or not IMAGE_ID.fullmatch(fields[0]) or fields[1] != "linux":
+    try:
+        info = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        raise ValueError("Could not read the sandbox image metadata.") from None
+    if not isinstance(info, dict):
+        raise ValueError("Could not read the sandbox image metadata.")
+    identifier, architecture = info.get("Id"), info.get("Architecture")
+    if (not isinstance(identifier, str) or not IMAGE_ID.fullmatch(identifier) or info.get("Os") != "linux"
+            or not isinstance(architecture, str) or not architecture):
         raise ValueError("Sandbox image must resolve to a Linux image with a full SHA-256 ID")
-    if len(fields) != 4 or fields[3] not in {"null", "{}"}:
+    configuration = info.get("Config")
+    if not isinstance(configuration, dict):
+        raise ValueError("Could not verify the sandbox image configuration.")
+    if configuration.get("Volumes") not in (None, {}):
         raise ValueError("Sandbox image must not declare writable volumes.")
-    return fields[0], fields[2]
+    return identifier, architecture
 
 
 def docker_command(workspace: Path, image: str, name: str, *, apparmor: bool = False) -> list[str]:
@@ -171,13 +183,14 @@ def run_tests(workspace: Path, trusted_demo: bool, image: str, label: str) -> di
     else:
         profile = docker_security_profile(env)
         # Recheck volumes on the same daemon that starts the workload.
+        if not IMAGE_ID.fullmatch(image):
+            raise SandboxUnavailable("Sandbox execution requires a resolved SHA-256 image ID.")
         try:
-            inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .Config.Volumes}}", image],
-                                        capture_output=True, text=True, timeout=5, check=False, env=env)
-        except (OSError, subprocess.TimeoutExpired):
-            raise SandboxUnavailable("Could not verify the sandbox image on the execution daemon.") from None
-        if inspection.returncode or inspection.stdout.strip() not in {"null", "{}"}:
-            raise SandboxUnavailable("The sandbox image on the execution daemon is missing or declares writable volumes.")
+            actual_image, _ = inspect_image(image, env)
+        except ValueError as exc:
+            raise SandboxUnavailable(str(exc)) from None
+        if actual_image != image:
+            raise SandboxUnavailable("The execution daemon did not return the pinned sandbox image.")
         command = docker_command(workspace, image, name, apparmor=bool(profile["apparmor"]))
     started = time.monotonic()
     chunks: list[bytes] = []

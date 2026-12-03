@@ -1,4 +1,5 @@
 import io
+import json
 from subprocess import CompletedProcess
 
 import pytest
@@ -6,10 +7,16 @@ import pytest
 from fixforge.sandbox import resolve_docker_image, run_tests
 
 
+def image_info(identifier, *, os_name="linux", arch="amd64", config=None):
+    return json.dumps({"Id": identifier, "Os": os_name, "Architecture": arch,
+                       "Config": {} if config is None else config})
+
+
 @pytest.mark.parametrize(
     "returncode, output, message",
-    [(1, "", "unavailable locally"), (0, "sha256:abcd linux amd64", "full SHA-256"),
-     (0, f"sha256:{'a' * 64} windows amd64", "Linux image")],
+    [(1, "", "unavailable locally"), (0, image_info("sha256:abcd"), "full SHA-256"),
+     (0, image_info("sha256:" + "a" * 64, os_name="windows"), "Linux image"),
+     (0, image_info("sha256:" + "a" * 64, config={"Volumes": {"/data": {}}}), "writable volumes")],
 )
 def test_image_resolution_rejects_missing_or_unsupported_images(monkeypatch, returncode, output, message):
     monkeypatch.setattr("fixforge.sandbox.pin_local_daemon", lambda _: None)
@@ -26,7 +33,7 @@ def test_image_reference_is_resolved_to_content_id(monkeypatch):
         assert command[:3] == ["docker", "image", "inspect"]
         assert command[-1] == "python:3.11-slim"
         assert "OPENAI_API_KEY" not in kwargs["env"]
-        return CompletedProcess(command, 0, f"{image_id} linux arm64 null\n")
+        return CompletedProcess(command, 0, image_info(image_id, arch="arm64"))
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
     monkeypatch.setattr("fixforge.sandbox.pin_local_daemon", lambda _: None)
@@ -55,7 +62,7 @@ def test_docker_recovers_the_harness_report_before_removing_the_container(tmp_pa
     def docker(command, **kwargs):
         commands.append(command[1])
         if command[1] == "image":
-            return CompletedProcess(command, 0, "null\n")
+            return CompletedProcess(command, 0, image_info("sha256:" + "a" * 64))
         if command[1] == "logs":
             return CompletedProcess(command, 0, b'Ran 1 test\nOK\nFIXFORGE_RESULT={"tests":1,"successful":true}\n')
         return CompletedProcess(command, 0, b"")
