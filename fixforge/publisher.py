@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from time import sleep
 from urllib.parse import quote, urlencode
@@ -13,9 +14,17 @@ from zipfile import BadZipFile, ZipFile
 
 from .config import GitHubTarget, Settings
 from .git_transport import git_environment, isolated_repository, run_git
+from .github_app import GitHubApp, GitHubRateLimited, rate_limit
 from .handoff import approved_base, prepare_handoff, repair_branch
+from .jobs import execution_lock
 from .provenance import assert_source_current
 from .store import digest
+
+MAX_BUNDLE_BYTES = 16 * 1024**2
+
+
+class GitHubTransient(ValueError):
+    pass
 
 
 class GitHubAPI:
@@ -24,6 +33,20 @@ class GitHubAPI:
         self.token = token
 
     def _request(self, method: str, path: str, data: dict | None = None, *, missing_ok: bool = False):
+        delays = (1, 2, None) if method == "GET" else (None,)
+        for delay in delays:
+            try:
+                return self._request_once(method, path, data, missing_ok=missing_ok)
+            except GitHubTransient:
+                if delay is None:
+                    raise
+                sleep(delay)
+            except GitHubRateLimited as exc:
+                if delay is None or exc.retry_after > 5:
+                    raise
+                sleep(exc.retry_after)
+
+    def _request_once(self, method: str, path: str, data: dict | None, *, missing_ok: bool):
         connection = http.client.HTTPSConnection("api.github.com", timeout=15)
         headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
                    "User-Agent": "FixForge", "X-GitHub-Api-Version": "2026-03-10"}
@@ -33,10 +56,17 @@ class GitHubAPI:
             connection.request(method, f"/repos/{self.target.repo}{path}",
                                body=json.dumps(data).encode() if data is not None else None, headers=headers)
             with connection.getresponse() as response:
+                if (retry_after := rate_limit(response)) is not None:
+                    raise GitHubRateLimited(retry_after)
+                if response.status in {500, 502, 503, 504}:
+                    raise GitHubTransient(f"GitHub {method} could not be confirmed (HTTP {response.status}).")
                 if response.status == 404 and missing_ok:
                     return None
-                if response.status == 403 and method == "POST" and path == "/pulls":
-                    if b"Resource not accessible by personal access token" in response.read(4096):
+                if response.status == 403:
+                    message = response.read(4096).lower()
+                    if b"rate limit" in message:
+                        raise GitHubRateLimited(60)
+                    if method == "POST" and path == "/pulls" and b"resource not accessible" in message:
                         raise ValueError("GitHub denied draft creation. Grant the publication token read and write "
                                          "access to Pull requests on the configured repository.")
                 if response.status != (201 if method == "POST" else 200):
@@ -49,7 +79,7 @@ class GitHubAPI:
         except (json.JSONDecodeError, UnicodeError):
             raise ValueError("GitHub returned invalid publication data") from None
         except (OSError, http.client.HTTPException):
-            raise ValueError("GitHub did not confirm the request. Retry publication to check its status.") from None
+            raise GitHubTransient("GitHub did not confirm the request. Retry publication to check its status.") from None
         finally:
             connection.close()
 
@@ -79,18 +109,59 @@ class GitHubAPI:
                                                      title=title, body=body))
 
 
-def _publication_target(settings: Settings, run: dict) -> GitHubTarget:
-    target = (settings.github_targets or {}).get(run.get("repository_id"))
+def publication_credentials_configured(settings: Settings) -> bool:
+    return bool(settings.github_app_id or re.fullmatch(r"[A-Za-z0-9_-]+", settings.github_publish_token))
+
+
+def _publication_target(settings: Settings, repository_id: str | None) -> GitHubTarget:
+    target = (settings.github_targets or {}).get(repository_id)
     if target is None:
         raise ValueError("Configure a GitHub publication target for this registered repository")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", settings.github_publish_token):
-        raise ValueError("Set a valid FIXFORGE_GITHUB_PUBLISH_TOKEN locally")
+    if not publication_credentials_configured(settings):
+        raise ValueError("Configure a GitHub App or set FIXFORGE_GITHUB_PUBLISH_TOKEN locally.")
     return target
+
+
+def check_publication_access(settings: Settings, repository_id: str, app: GitHubApp | None = None) -> None:
+    target = _publication_target(settings, repository_id)
+    token = (app or GitHubApp(settings)).token(target, "check") if settings.github_app_id else settings.github_publish_token
+    if GitHubAPI(target, token).branch_sha(target.base) is None:
+        raise ValueError("The configured GitHub base branch is missing or inaccessible.")
+
+
+def approval_target(settings: Settings, run: dict) -> dict | None:
+    target = (settings.github_targets or {}).get(run.get("repository_id"))
+    if target is None or run.get("provider") == "demo":
+        return None
+    return dict(repository_id=run["repository_id"], repo=target.repo.lower(), base=target.base,
+                source_commit=(run.get("source_revision") or {}).get("commit"),
+                patch_sha256=run["evidence"]["patch_sha256"], evidence_sha256=run["evidence"]["manifest_sha256"])
+
+
+def require_publication_approval(settings: Settings, run: dict) -> None:
+    approved = (run.get("decision") or {}).get("publication_target")
+    if approved is None or approved != approval_target(settings, run):
+        raise ValueError("The GitHub destination was not approved for this source, patch and evidence. "
+                         "Verify and approve a new repair for this destination.")
+
+
+@contextmanager
+def publication_lock(settings: Settings, run_id: str):
+    if not re.fullmatch(r"[0-9a-f]{12}", run_id):
+        raise ValueError("Invalid repair ID.")
+    directory = settings.data_dir / "publication-locks"
+    directory.mkdir(exist_ok=True)
+    with execution_lock(directory / run_id) as acquired:
+        if not acquired:
+            raise ValueError("A GitHub publication is already in progress for this repair.")
+        yield
 
 
 def preview_publication(settings: Settings, run: dict) -> dict:
     base_commit = approved_base(run)
-    target = _publication_target(settings, run)
+    target = _publication_target(settings, run.get("repository_id"))
+    require_publication_approval(settings, run)
+    assert_source_current((settings.repositories or {}).get(run.get("repository_id")), run.get("source_revision"))
     branch = repair_branch(run["id"])
     if target.base == branch or len(base_commit) != 40:
         raise ValueError("GitHub publication requires a separate target branch and a SHA-1 Git base")
@@ -100,9 +171,9 @@ def preview_publication(settings: Settings, run: dict) -> dict:
     return {**preview, "sha256": digest({**preview, "run_id": run["id"], "decision": run["decision"]})}
 
 
-def publish_repair(settings: Settings, run: dict) -> dict:
-    target = _publication_target(settings, run)
-    token = settings.github_publish_token
+def publish_repair(settings: Settings, run: dict, app: GitHubApp | None = None) -> dict:
+    target = _publication_target(settings, run.get("repository_id"))
+    require_publication_approval(settings, run)
     package, receipt = prepare_handoff(settings, run)
     branch, base, head = receipt["branch"], receipt["base_commit"], receipt["prepared_commit"]
     if target.base == branch or len(base) != 40:
@@ -122,6 +193,7 @@ def publish_repair(settings: Settings, run: dict) -> dict:
             f"- Patch SHA-256 `{receipt['patch_sha256']}`\n"
             f"- Evidence manifest SHA-256 `{receipt['evidence_manifest_sha256']}`"
             f"{issue_line}\n\n{marker}")
+    token = (app or GitHubApp(settings)).token(target, "publish") if settings.github_app_id else settings.github_publish_token
     api = GitHubAPI(target, token)
     existing = api.existing_pull(branch)
     if existing is not None:
@@ -150,6 +222,8 @@ def publish_repair(settings: Settings, run: dict) -> dict:
 
     try:
         draft = api.open_draft(branch, f"FixForge repair {receipt['run_id']}", body)
+    except GitHubRateLimited:
+        raise
     except ValueError:
         existing = api.existing_pull(branch)
         if existing is None:
@@ -193,7 +267,13 @@ def _publication(pull: dict, target: GitHubTarget, receipt: dict, marker: str, *
 def _push_branch(repository: Path, package: Path, receipt: dict, target: GitHubTarget, token: str) -> None:
     try:
         with ZipFile(package) as archive:
-            bundle = archive.read("repair.bundle")
+            entries = [member for member in archive.infolist() if member.filename == "repair.bundle"]
+            if len(entries) != 1 or not 0 < entries[0].file_size <= MAX_BUNDLE_BYTES:
+                raise ValueError("The approved package must contain exactly one bounded Git bundle.")
+            with archive.open(entries[0]) as member:
+                bundle = member.read(MAX_BUNDLE_BYTES + 1)
+            if len(bundle) != entries[0].file_size:
+                raise ValueError("The approved Git bundle has an unexpected size.")
     except (BadZipFile, KeyError, OSError):
         raise ValueError("Could not read the approved Git bundle") from None
     if hashlib.sha256(bundle).hexdigest() != receipt["bundle_sha256"]:

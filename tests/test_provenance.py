@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from fixforge.provenance import assert_source_current, capture_source
+from fixforge.provenance import assert_source_current, capture_source, git_state
 
 
 def git(root, *args):
@@ -37,6 +37,15 @@ def test_new_commit_without_source_changes_is_stale(tmp_path):
     git(root, "-c", "user.name=FixForge Tests", "-c", "user.email=tests@example.invalid", "commit", "--allow-empty", "-m", "New revision")
     with pytest.raises(ValueError, match="changed since verification"):
         assert_source_current(root, revision)
+
+
+def test_branch_display_preserves_the_captured_source_identity(tmp_path):
+    root = repository(tmp_path)
+    _, revision = capture_source(root)
+    assert git_state(root, include_branch=True)["branch"] == "main"
+    git(root, "checkout", "--detach")
+    assert git_state(root, include_branch=True)["branch"] is None
+    assert_source_current(root, revision)
 
 
 def test_untracked_python_content_is_bound_even_when_git_status_names_match(tmp_path):

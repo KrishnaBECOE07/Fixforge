@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 
 
 def git_environment() -> dict[str, str]:
-    secrets = {"GITHUB_TOKEN", "GH_TOKEN", "FIXFORGE_GITHUB_PUBLISH_TOKEN", "OPENAI_API_KEY"}
+    secrets = {"GITHUB_TOKEN", "GH_TOKEN", "FIXFORGE_GITHUB_PUBLISH_TOKEN", "OPENAI_API_KEY",
+               "FIXFORGE_GITHUB_APP_KEY_FILE", "FIXFORGE_GITHUB_WEBHOOK_SECRET"}
     env = {name: value for name, value in os.environ.items()
            if not name.upper().startswith("GIT_") and name.upper() not in secrets}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
@@ -20,6 +21,7 @@ def git_environment() -> dict[str, str]:
 def run_git(cwd: Path, *args: str, env: dict[str, str], data: bytes | None = None) -> bytes:
     try:
         result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.longpaths=true",
+                                 "-c", f"core.hooksPath={os.devnull}",
                                  "-C", str(cwd), *args],
                                 input=data, capture_output=True, env=env, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):

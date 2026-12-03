@@ -1,165 +1,262 @@
-"""Exercise the FixForge API on four project-owned defects with independent Docker checks."""
+"""Run resumable local Ollama repair comparisons with isolated acceptance tests."""
+from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import shutil
+import os
+import sqlite3
 import tempfile
-import time
+from dataclasses import replace
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+from fixforge.config import DEFAULT_OLLAMA_ENDPOINT, DEFAULT_OLLAMA_MODEL, Settings, load_env
+from fixforge.jobs import execution_lock
+from fixforge.providers import check_ollama_model, list_ollama_models, ollama_model_version, warm_ollama_model
+from fixforge.sandbox import resolve_docker_image
+from fixforge.store import Store, digest, now
 
-from fixforge.api import create_app
-from fixforge.config import DEFAULT_OLLAMA_MODEL, Settings
-from fixforge.intelligence import safe_path
-from fixforge.metrics import ACTIVE_STATUSES, failure_category
-from fixforge.policy import REGRESSION_PATH
-from fixforge.providers import check_ollama_model
-from fixforge.sandbox import resolve_docker_image, run_tests
-from fixforge.store import now
-from fixforge.verification import assess_baseline, assess_patch, assess_reproduction
-
-
-HERE = Path(__file__).resolve().parent
-CASES = {
-    "shipment_count": (
-        "inventory", "A partial shipment is dropped",
-        "shipment_count(13, 4) returns 3 but needs 4 shipments. Count a partially filled shipment. "
-        "Keep zero units, exact multiples, and validation working. Limit changes to shipment_count.",
-    ),
-    "restock_queue": (
-        "inventory", "The restock queue reorders equal priorities",
-        "restock_queue should keep arrival order among items sharing a priority. For example, "
-        "[(\"alpha\", 2), (\"beta\", 2), (\"urgent\", 3)] should become "
-        "[(\"urgent\", 3), (\"alpha\", 2), (\"beta\", 2)]. Keep descending priority and the input list intact. "
-        "Limit changes to restock_queue.",
-    ),
-    "normalize_zone": (
-        "dispatch", "Mixed whitespace produces invalid zone labels",
-        "normalize_zone(' north  west\\tbay ') should return 'NORTH-WEST-BAY'. Treat a run of whitespace "
-        "as one separator inside a label. Keep uppercase, existing hyphens, and the blank-label error. "
-        "Limit changes to normalize_zone.",
-    ),
-    "next_departure": (
-        "dispatch", "Orders miss departures at their ready hour",
-        "next_departure(10, [18, 9, 10]) returns 18 but should return 10. The ready hour is inclusive. "
-        "Keep the earliest suitable hour regardless of input order, None when unavailable, and hour validation. "
-        "Limit changes to next_departure.",
-    ),
-}
-REPRODUCTIONS = {
-    "shipment_count": ("stock", (13, 4), 4),
-    "restock_queue": ("stock", ([("alpha", 2), ("beta", 2), ("urgent", 3)],),
-                      [("urgent", 3), ("alpha", 2), ("beta", 2)]),
-    "normalize_zone": ("routing", (" north  west\tbay ",), "NORTH-WEST-BAY"),
-    "next_departure": ("routing", (10, [18, 9, 10]), 10),
-}
+from .benchmark import (CONFIGURATIONS, DEFAULT_CONFIGURATIONS, InfrastructureFailure, acceptance_result,
+                        engine_for, execute, materialize, result_for, validate_control)
+from .corpus import CASES, HERE, corpus_fingerprint
+from .report import INFRASTRUCTURE_FAILURE, SCHEMA_VERSION, checkpoint
 
 
-def operator_regression(case: str) -> str:
-    module, arguments, expected = REPRODUCTIONS[case]
-    return f"""import unittest
-
-from {module} import {case}
-
-
-class IssueRegression(unittest.TestCase):
-    def test_issue_example(self):
-        self.assertEqual({case}(*{arguments!r}), {expected!r})
-"""
+def protocol_fingerprint() -> str:
+    root = HERE.parent.parent
+    files = sorted([*HERE.glob("*.py"), *(root / "fixforge").glob("*.py")])
+    return digest({path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+                   for path in files})
 
 
-def repair(client: TestClient, issue: dict) -> dict:
-    preview = client.post("/api/source-preview", json=issue)
-    preview.raise_for_status()
-    response = client.post("/api/runs", json={**issue, "source_review_sha256": preview.json()["sha256"]})
-    response.raise_for_status()
-    endpoint = f"/api/runs/{response.json()['id']}"
-    while True:
-        response = client.get(endpoint)
-        response.raise_for_status()
-        run = response.json()
-        if run["status"] not in ACTIVE_STATUSES:
-            return run
-        time.sleep(0.25)
+def make_report(args: argparse.Namespace) -> dict:
+    profile_names = args.configuration or (("operator",) if args.operator_test else DEFAULT_CONFIGURATIONS)
+    cases = list(dict.fromkeys(args.case or CASES))
+    configs = list(dict.fromkeys(profile_names))
+    repeats = args.repeats if args.repeats is not None else 3
+    settings = Settings(data_dir=args.output, image=args.image or os.getenv("FIXFORGE_SANDBOX_IMAGE", "python:3.11-slim"),
+                        ollama_endpoint=args.endpoint or os.getenv("FIXFORGE_OLLAMA_ENDPOINT", DEFAULT_OLLAMA_ENDPOINT),
+                        ollama_model=args.model or os.getenv("FIXFORGE_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
+                        ollama_timeout_seconds=(args.timeout if args.timeout is not None else
+                                                int(os.getenv("FIXFORGE_OLLAMA_TIMEOUT_SECONDS", "300"))),
+                        max_context_chars=args.context_chars if args.context_chars is not None else 1200,
+                        max_output_tokens=args.output_tokens if args.output_tokens is not None else 1800,
+                        ollama_temperature=args.temperature if args.temperature is not None else 0.2,
+                        patch_format=args.patch_format or "provider_default",
+                        repair_attempts=args.repair_attempts or 3)
+    plan = {
+        "cases": cases, "configurations": configs, "repeats": repeats,
+        "profiles": {name: vars(CONFIGURATIONS[name]) for name in configs},
+        "settings": {key: getattr(settings, key) for key in (
+            "image", "ollama_endpoint", "ollama_model", "ollama_timeout_seconds",
+            "max_context_chars", "max_output_tokens", "patch_format", "repair_attempts", "ollama_temperature",
+        )},
+    }
+    trials = {}
+    for case_number, name in enumerate(cases):
+        for repeat in range(1, repeats + 1):
+            rotation = (case_number + repeat - 1) % len(configs)
+            for config in configs[rotation:] + configs[:rotation]:
+                trials[f"{name}/{repeat}/{config}"] = {
+                    "case": name, "category": CASES[name].category, "repeat": repeat, "seed": repeat - 1,
+                    "configuration": config, "infrastructure_failures": [], "generation": 0,
+                }
+    return {"schema_version": SCHEMA_VERSION, "status": "created", "started_at": now(), "plan": plan,
+            "plan_sha256": digest(plan), "corpus_sha256": corpus_fingerprint(), "protocol_sha256": protocol_fingerprint(),
+            "environment": {}, "events": [], "controls": {}, "trials": trials}
 
 
-def evaluate_case(client: TestClient, output: Path, case: str, repository: Path, image: str,
-                  *, operator_test: bool = False) -> dict:
-    repo_id, title, body = CASES[case]
-    workspace = shutil.copytree(repository, output / case, ignore=shutil.ignore_patterns("__pycache__"))
-    private_test = (HERE / "acceptance" / f"{case}.py").read_bytes()
-    control = run_tests(workspace, False, image, "Independent control · public baseline")
-    (workspace / REGRESSION_PATH).write_bytes(private_test)
-    before = run_tests(workspace, False, image, "Independent acceptance · original code")
-    reproduction = assess_reproduction(control, before)
-    if not assess_baseline(control)["accepted"] or not reproduction["accepted"]:
-        raise ValueError(f"{case}: the independent suite did not isolate the expected defect: {reproduction['reason']}")
-
-    issue = dict(repository_id=repo_id, title=title, body=body, provider="ollama")
-    if operator_test:
-        issue["supplied_regression"] = operator_regression(case)
-    run = repair(client, issue)
-    (output / f"{case}-run.json").write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
-    verdict = run["status"] == "review" and run["integrity_valid"]
-    after = None
-    if verdict:
-        for change in run["files"]:
-            if change["path"] != REGRESSION_PATH:
-                safe_path(workspace, change["path"]).write_text(change["after"], encoding="utf-8")
-        after = run_tests(workspace, False, image, "Independent acceptance · patched code")
-
-    acceptance = assess_patch(before, after) if after else None
-    return dict(case=case, repository=repo_id, run_id=run["id"], status=run["status"], verified=verdict,
-                stop_reason=run["error"], stop_category=failure_category(run) if run["status"] == "failed" else None,
-                edit_format=(run.get("provider_record") or {}).get("edit_format"),
-                usage=(run.get("provider_record") or {}).get("usage"), duration_ms=run.get("duration_ms"),
-                source_sha256=run.get("source_sha256"), acceptance_test_sha256=hashlib.sha256(private_test).hexdigest(),
-                independent_before=before["report"], independent_after=after["report"] if after else None,
-                resolved=bool(acceptance and acceptance["accepted"]))
+def load_report(path: Path) -> dict:
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if report.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("This report predates resumable comparisons. Start a new experiment.")
+    if report.get("plan_sha256") != digest(report["plan"]):
+        raise ValueError("The saved experiment plan changed. Restore it or start a new experiment.")
+    if report.get("corpus_sha256") != corpus_fingerprint() or report.get("protocol_sha256") != protocol_fingerprint():
+        raise ValueError("The benchmark code or fixtures changed. Resume on the original revision or start a new experiment.")
+    return report
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=DEFAULT_OLLAMA_MODEL, help="A locally installed Ollama model")
-    parser.add_argument("--image", default="python:3.11-slim", help="A pre-pulled Linux Docker image")
-    parser.add_argument("--case", action="append", choices=CASES, help="Select a case. Repeat to select several.")
-    parser.add_argument("--operator-test", action="store_true", help="Supply a regression for the public issue example")
-    parser.add_argument("--output", type=Path, default=Path(".fixforge/evaluation"))
-    args = parser.parse_args()
-
+def preflight(settings: Settings, expected: dict) -> dict:
+    endpoint, model = settings.ollama_endpoint, settings.ollama_model
     try:
-        check_ollama_model(args.model)
-        image, architecture = resolve_docker_image(args.image)
-        args.output.mkdir(parents=True, exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix="trial-", dir=args.output.resolve()))
-        repositories = {name: shutil.copytree(HERE / "repositories" / name, output / "sources" / name,
-                                             ignore=shutil.ignore_patterns("__pycache__"))
-                        for name in ("inventory", "dispatch")}
-        settings = Settings(data_dir=output / "workbench", repositories=repositories, image=image,
-                            inference_provider="ollama", ollama_model=args.model)
-        cases = list(dict.fromkeys(args.case or CASES))
-        report = dict(started_at=now(), provider="ollama", model=args.model, image_id=image,
-                      regression_origin="operator" if args.operator_test else "model",
-                      architecture=architecture, limits=settings.inference_limits("ollama"),
-                      requested_cases=cases, cases=[])
-        print(f"Local trial directory: {output}", flush=True)
-        with TestClient(create_app(settings)) as client:
-            for case in cases:
-                print(f"Running {case}", flush=True)
-                row = evaluate_case(client, output, case, repositories[CASES[case][0]], image,
-                                    operator_test=args.operator_test)
-                report["cases"].append(row)
-                (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-                result = "independent tests passed" if row["resolved"] else row["stop_category"] or "independent tests failed"
-                print(f"{case}: {result} ({row['run_id']})", flush=True)
-    except ValueError as error:
-        parser.exit(1, f"Evaluation stopped: {error}\n")
+        models = list_ollama_models(endpoint)
+    except ValueError as exc:
+        raise InfrastructureFailure("provider_health", str(exc)) from None
+    try:
+        check_ollama_model(model, endpoint)
+        model_digest = ollama_model_version(model, endpoint, models=models)
+        if model_digest is None:
+            raise ValueError(f"Ollama at {endpoint} did not list a digest for {model}. Pull the local model or check its tag.")
+        if expected and model_digest != expected["model_digest"]:
+            raise ValueError("The installed model digest differs from the saved experiment. Restore the original model to resume.")
+    except ValueError as exc:
+        raise InfrastructureFailure("model_availability", str(exc)) from None
+    try:
+        image, architecture = resolve_docker_image(expected.get("image_id", settings.image))
+    except ValueError as exc:
+        raise InfrastructureFailure("docker", str(exc)) from None
+    try:
+        warm_ollama_model(model, endpoint, settings.ollama_timeout_seconds)
+    except ValueError as exc:
+        raise InfrastructureFailure("model_warmup", str(exc)) from None
+    return {"model_digest": model_digest, "image_id": image, "architecture": architecture}
 
-    print(f"Reached review: {sum(row['verified'] for row in report['cases'])}/{len(cases)}")
-    print(f"Resolved: {sum(row['resolved'] for row in report['cases'])}/{len(cases)}")
+
+def run_experiment(directory: Path, report: dict, *, preflight_only: bool = False) -> int:
+    report_path = directory / "report.json"
+    pending = [(key, trial) for key, trial in report["trials"].items() if trial.get("result") is None]
+    if not pending:
+        return 0
+    store_path = directory / "db"
+    settings = Settings(data_dir=store_path, **report["plan"]["settings"])
+    active = None
+    report["status"] = "running"
+    checkpoint(report_path, report)
+    try:
+        environment = preflight(settings, report["environment"])
+        report["environment"] = environment
+        report["events"].append({"at": now(), "classification": "preflight_passed", "phase": "startup"})
+        if preflight_only:
+            report["status"] = "ready"
+            checkpoint(report_path, report)
+            return 0
+        checkpoint(report_path, report)
+        repositories = {case_id: directory / "s" / case_id for case_id in report["plan"]["cases"]}
+        settings = replace(settings, repositories=repositories, image=environment["image_id"],
+                           ollama_model_digest=environment["model_digest"])
+        store = Store(store_path)
+        for key, trial in pending:
+            active = trial
+            case_id = trial["case"]
+            case = CASES[case_id]
+            repository = materialize(repositories[case_id], case)
+            if case_id not in report["controls"]:
+                report["controls"][case_id] = {
+                    "acceptance_test_sha256": hashlib.sha256(case.acceptance.encode()).hexdigest(),
+                    "original": validate_control(directory, case, settings.image),
+                }
+                checkpoint(report_path, report)
+            before = report["controls"][case_id]["original"]
+            engine = engine_for(settings, store, trial["configuration"], trial["repeat"])
+            request_key = digest({"trial": key, "generation": trial["generation"]})
+            run = engine.prepare(request_key, case_id, case, repository)
+            trial["run_id"] = run["id"]
+            checkpoint(report_path, report)
+            print(f"Running {key} ({run['id']})", flush=True)
+            run = execute(engine, run["id"])
+            after = acceptance_result(directory, case, settings.image, before, run)
+            trial["result"] = result_for(run, before, after)
+            checkpoint(report_path, report)
+            print(f"  {trial['result']['classification']}", flush=True)
+            active = None
+    except (InfrastructureFailure, OSError, sqlite3.Error) as exc:
+        phase = exc.phase if isinstance(exc, InfrastructureFailure) else "storage"
+        error = str(exc) if isinstance(exc, InfrastructureFailure) else f"{type(exc).__name__} while accessing benchmark files."
+        incident = {"at": now(), "phase": phase, "classification": INFRASTRUCTURE_FAILURE, "error": error}
+        if active is None:
+            report["events"].append(incident)
+        else:
+            active["infrastructure_failures"].append({**incident, "run_id": active.get("run_id")})
+            if isinstance(exc, InfrastructureFailure) and exc.retry_repair:
+                active["generation"] += 1
+                active.pop("run_id", None)
+        report["status"] = "paused"
+        checkpoint(report_path, report)
+        print(f"Benchmark paused ({phase}). {error}", flush=True)
+        print(f'Resume with --resume "{directory}"', flush=True)
+        return 2
+    except KeyboardInterrupt:
+        report["status"] = "interrupted"
+        report["events"].append({"at": now(), "classification": "interrupted", "phase": "execution"})
+        checkpoint(report_path, report)
+        print(f'Benchmark interrupted. Resume with --resume "{directory}"', flush=True)
+        return 130
+
+    report["status"] = "completed"
+    report["finished_at"] = now()
+    checkpoint(report_path, report)
+    for name, totals in report["summary"]["configurations"].items():
+        score = totals["independent_resolution_rate"]
+        print(f"{name}: resolved {score['count']}/{score['eligible']}", flush=True)
+    return 0
+
+
+def parse_args(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", help="A locally installed Ollama model")
+    parser.add_argument("--endpoint", help="Loopback Ollama HTTP origin")
+    parser.add_argument("--image", help="A pre-pulled Linux Docker image")
+    parser.add_argument("--case", action="append", choices=CASES, help="Select a case. Repeat to select several.")
+    parser.add_argument("--configuration", action="append", choices=CONFIGURATIONS,
+                        help="Select a configuration. Repeat to select several.")
+    parser.add_argument("--operator-test", action="store_true", help="Run the optional operator-supplied regression configuration")
+    parser.add_argument("--repeats", type=int, choices=range(1, 21), help="Repetitions per case and configuration (default 3)")
+    parser.add_argument("--patch-format", choices=("provider_default", "unified_diff"))
+    parser.add_argument("--repair-attempts", type=int, choices=(2, 3), help="Candidate limit in feedback configurations")
+    parser.add_argument("--timeout", type=int, help="Ollama request timeout in seconds")
+    parser.add_argument("--context-chars", type=int, help="Shared source character budget (default 1200)")
+    parser.add_argument("--output-tokens", type=int, help="Shared output token budget (default 1800)")
+    parser.add_argument("--temperature", type=float, help="Shared Ollama sampling temperature (default 0.2)")
+    parser.add_argument("--output", type=Path, default=Path(".fixforge/evaluation"))
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--preflight-only", action="store_true", help="Check and warm dependencies, then save a resumable report")
+    action.add_argument("--validate-corpus", action="store_true", help="Run buggy and fixed corpus controls in Docker without inference")
+    parser.add_argument("--resume", type=Path, help="Resume an experiment directory or report.json with the original plan")
+    args = parser.parse_args(argv)
+    if args.operator_test and args.configuration:
+        parser.error("--operator-test and --configuration cannot be combined")
+    if args.resume and (args.validate_corpus or args.operator_test or any(
+        getattr(args, field) is not None for field in (
+            "model", "endpoint", "image", "case", "configuration", "repeats", "patch_format",
+            "repair_attempts", "timeout", "context_chars", "output_tokens", "temperature",
+        )
+    )):
+        parser.error("--resume keeps the original cases, configurations and provider settings")
+    return parser, args
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_env()
+    parser, args = parse_args(argv)
+    try:
+        if args.validate_corpus:
+            image, _ = resolve_docker_image(args.image or os.getenv("FIXFORGE_SANDBOX_IMAGE", "python:3.11-slim"))
+            args.output.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="corpus-", dir=args.output.resolve()) as output:
+                cases = list(dict.fromkeys(args.case or CASES))
+                for name in cases:
+                    for attempt in range(2):
+                        try:
+                            validate_control(Path(output), CASES[name], image, reference=True)
+                            break
+                        except InfrastructureFailure as exc:
+                            if exc.phase != "docker" or attempt == 1:
+                                raise ValueError(f"{name} failed validation. {exc}") from None
+                            print(f"Retrying {name} after a Docker runner error. {exc}", flush=True)
+                    print(f"Validated {name}", flush=True)
+            print(f"Corpus controls passed for {len(cases)} cases.", flush=True)
+            return 0
+
+        if args.resume:
+            path = args.resume.resolve()
+            directory = path.parent if path.name == "report.json" else path
+            if not (directory / "report.json").is_file():
+                raise ValueError("No report.json exists at the specified experiment path.")
+        else:
+            report = make_report(args)
+            args.output.mkdir(parents=True, exist_ok=True)
+            directory = Path(tempfile.mkdtemp(prefix="trial-", dir=args.output.resolve()))
+        with execution_lock(directory / "experiment.lock") as acquired:
+            if not acquired:
+                raise ValueError("Another process is already running this experiment.")
+            if args.resume:
+                report = load_report(directory / "report.json")
+            print(f"Benchmark report at {directory / 'report.json'}", flush=True)
+            return run_experiment(directory, report, preflight_only=args.preflight_only)
+    except (ValueError, OSError) as exc:
+        parser.exit(2, f"Benchmark setup stopped. {exc}\n")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

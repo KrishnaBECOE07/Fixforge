@@ -1,15 +1,54 @@
 import io
 import json
 import urllib.error
+from dataclasses import replace
 
 import pytest
 
 from fixforge.config import DEFAULT_OLLAMA_MODEL, Settings
 from fixforge.disclosure import prepare_disclosure
-from fixforge.providers import ProviderTimeoutError, ollama_request, propose, read_github_issue
+from fixforge.providers import (ProviderTimeoutError, TransientProviderError, check_openai_model,
+                               ollama_request, propose, read_github_issue)
+from conftest import CLOUD_BUDGET
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 404])
+def test_openai_model_check_uses_metadata_without_inference(tmp_path, monkeypatch, status):
+    class ModelResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    class OpenAIConnection:
+        def __init__(self, host, timeout):
+            assert (host, timeout) == ("api.openai.com", 5)
+
+        def request(self, method, path, *, headers):
+            assert method == "GET" and path == "/v1/models/test-model"
+            assert headers == {"Authorization": "Bearer synthetic-key"}
+
+        def getresponse(self):
+            result = ModelResponse()
+            result.status = status
+            return result
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("fixforge.providers.http.client.HTTPSConnection", OpenAIConnection)
+    settings = Settings(data_dir=tmp_path, api_key="synthetic-key", model="test-model")
+    if status == 200:
+        check_openai_model(settings)
+    else:
+        with pytest.raises(ValueError, match=f"HTTP {status}"):
+            check_openai_model(settings)
 
 
 def request_proposal(settings, issue=None, *, provider="openai"):
+    if provider == "openai" and not settings.openai_budget_microusd:
+        settings = replace(settings, **CLOUD_BUDGET)
     run = {"provider": provider, "repository_id": "pilot", **(issue or {"title": "x", "body": "y"})}
     disclosure = prepare_disclosure(settings, run, {"app.py": "# untrusted source"},
                                     [{"path": "app.py"}], {"identity_sha256": "a" * 64})
@@ -49,10 +88,32 @@ def test_incomplete_ai_response_never_becomes_a_proposal(tmp_path, monkeypatch):
         request_proposal(Settings(data_dir=tmp_path, api_key="test"))
 
 
+def test_openai_reservations_survive_restart_and_block_additional_requests(tmp_path, monkeypatch):
+    calls = []
+
+    def respond(*_args, **_kwargs):
+        calls.append("request")
+        raise TimeoutError()
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    settings = Settings(data_dir=tmp_path, api_key="test", openai_budget_microusd=115_000,
+                        openai_input_microusd_per_million=2_000_000,
+                        openai_output_microusd_per_million=8_000_000)
+    with pytest.raises(ProviderTimeoutError) as first:
+        request_proposal(settings)
+    assert first.value.provider_record["stop_reason"] == "timeout"
+    assert first.value.provider_record["reserved_microusd"] > settings.openai_budget_microusd // 2
+    with pytest.raises(ValueError, match="spending limit reached") as denied:
+        request_proposal(replace(settings))
+    assert denied.value.provider_record["stop_reason"] == "budget_denied"
+    assert not denied.value.provider_record["dispatched"]
+    assert calls == ["request"]
+
+
 @pytest.mark.parametrize("error,expected", [
     (TimeoutError(), ProviderTimeoutError),
     (urllib.error.URLError(TimeoutError()), ProviderTimeoutError),
-    (urllib.error.URLError("DNS unavailable"), ValueError),
+    (urllib.error.URLError("DNS unavailable"), TransientProviderError),
 ])
 def test_openai_deadlines_are_distinct_from_connection_failures(tmp_path, monkeypatch, error, expected):
     def fail(*_args, **_kwargs):
@@ -71,6 +132,25 @@ def test_ollama_reports_provider_deadlines(monkeypatch):
     monkeypatch.setattr("fixforge.providers.http.client.HTTPConnection.request", fail)
     with pytest.raises(ProviderTimeoutError, match="request deadline"):
         ollama_request("/api/chat", {}, timeout=5)
+
+
+def test_ollama_accepts_a_configured_loopback_port(monkeypatch):
+    def offline(host, port, *, timeout):
+        assert (host, port, timeout) == ("127.0.0.1", 11435, 5)
+        raise AssertionError("Reached configured loopback address")
+
+    monkeypatch.setattr("fixforge.providers.http.client.HTTPConnection", offline)
+    with pytest.raises(AssertionError, match="configured loopback"):
+        ollama_request("/api/tags", None, timeout=5, endpoint="http://localhost:11435")
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://192.0.2.1:11434", "https://localhost:11434", "http://user:pass@127.0.0.1:11434",
+    "http://127.0.0.1:11434/api", "http://localhost:70000", "http://localhost:0", "http://localhost:11434?proxy=1",
+])
+def test_ollama_rejects_endpoints_outside_its_local_http_boundary(tmp_path, endpoint):
+    with pytest.raises(ValueError, match="loopback HTTP origin"):
+        Settings(data_dir=tmp_path, ollama_endpoint=endpoint)
 
 
 @pytest.mark.parametrize("url", ["http://github.com/a/b/issues/1", "https://evil.example/a/b/issues/1", "https://github.com/a/../issues/1", "https://github.com/a/b/pull/1", "https://github.com/a/b/issues/1?token=secret"])
@@ -182,12 +262,16 @@ def test_ollama_sends_only_reviewed_input_to_loopback(tmp_path, monkeypatch):
             self.timeout = timeout
 
         def request(self, method, path, *, body, headers):
-            assert method == "POST"
+            assert method == ("GET" if path == "/api/tags" else "POST")
             assert headers == {"Content-Type": "application/json"}
             self.path = path
-            calls.append((path, json.loads(body), self.timeout))
+            calls.append((path, json.loads(body) if body else None, self.timeout))
 
         def getresponse(self):
+            if self.path == "/api/tags":
+                return LocalResponse(json.dumps({
+                    "models": [{"name": DEFAULT_OLLAMA_MODEL, "digest": "d" * 64}],
+                }).encode())
             response = {} if self.path == "/api/show" else {
                 "done": True, "done_reason": "stop", "prompt_eval_count": 190, "eval_count": 88,
                 "message": {"role": "assistant", "content": json.dumps(proposed)},
@@ -203,10 +287,10 @@ def test_ollama_sends_only_reviewed_input_to_loopback(tmp_path, monkeypatch):
     assert {key: value for key, value in result.items() if key != "_provider"} == {
         **proposed, "edits": [{"path": "app.py", "content": "# bounded patch"}],
     }
-    assert [call[0] for call in calls] == ["/api/show", "/api/chat"]
+    assert [call[0] for call in calls] == ["/api/show", "/api/tags", "/api/chat"]
     assert calls[0][1] == {"model": DEFAULT_OLLAMA_MODEL}
-    assert calls[0][2] == 5 and calls[1][2] == 180
-    payload = calls[1][1]
+    assert calls[0][2] == 5 and calls[2][2] == 180
+    payload = calls[2][1]
     assert "private-cloud-key" not in json.dumps(payload)
     assert "tools" not in payload and payload["stream"] is False
     assert payload["truncate"] is False and payload["shift"] is False and payload["think"] is False
@@ -218,12 +302,13 @@ def test_ollama_sends_only_reviewed_input_to_loopback(tmp_path, monkeypatch):
     }
     assert result["_provider"]["provider"] == "ollama"
     assert result["_provider"]["edit_format"] == "exact_replacement"
+    assert result["_provider"]["model_version"] == "d" * 64
     assert result["_provider"]["limits"]["timeout_seconds"] == 180
     assert result["_provider"]["usage"] == {"input_tokens": 190, "output_tokens": 88, "total_tokens": 278}
 
 
 def test_ollama_blocks_remote_model_before_disclosing_source(tmp_path, monkeypatch):
-    def remote_model(path, payload, timeout):
+    def remote_model(path, payload, timeout, *, endpoint):
         assert path == "/api/show" and payload == {"model": DEFAULT_OLLAMA_MODEL}
         return {"remote_model": "example", "remote_host": "https://example.invalid"}
 
@@ -233,7 +318,7 @@ def test_ollama_blocks_remote_model_before_disclosing_source(tmp_path, monkeypat
 
 
 def test_ollama_keeps_usage_when_generation_hits_output_limit(tmp_path, monkeypatch):
-    def incomplete(path, payload, timeout):
+    def incomplete(path, payload, timeout, *, endpoint):
         return {} if path == "/api/show" else {
             "done": True, "done_reason": "length", "prompt_eval_count": 12, "eval_count": 256,
         }

@@ -46,7 +46,7 @@ React/TypeScript frontend → FastAPI control plane → persistent run state →
 
 Today: SQLite, one worker thread, Python `ast`, a fixed unittest harness, optional OpenAI adapter, Docker execution and local artifact export. Keep these explicit boundaries before adopting orchestration frameworks.
 
-Next: PostgreSQL for multi-user state; a durable queue with job leases, cancellation and retry; object storage for artifacts; revision-pinned repository snapshots; GitHub App installation tokens. Introduce Tree-sitter only when a second language is justified by evaluation. Docker executes workloads on dedicated workers; a shared SaaS requires stronger isolation and independent security review.
+The local SQLite queue supports job leases, cancellation and retry. Hosted work would require multi-user state, object storage for artifacts, GitHub App installation tokens, dedicated Docker workers and an independent security review. Introduce Tree-sitter if evaluation justifies a second language.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the implemented data flow.
 
@@ -108,7 +108,8 @@ Remaining effort is estimated at **35–55 focused hours to private beta** and *
 - Verification quality: implemented named outcomes and conservative failure classes; validate classification across unseen repositories.
 - Generated test review: reject trivial assertions, unrelated failures, runner tampering and test-discovery manipulation. Static checks alone cannot fully solve this.
 - Source handling: local allowlist, explicit disclosure review and blocking checks for common credential formats implemented. File-by-file disclosure settings and broader detection remain planned.
-- Budget: one attempt with configurable source context, output tokens and timeout plus reported token usage is implemented; a dollar spend cap remains planned.
+- Budget: bounded repair attempts, source context, output and timeout. OpenAI uses a persistent workspace budget based on configured model rates.
+- Show per-attempt changes, verification results, and stop reasons in repair details when the engine records bounded retries. Repository history already links to individual recorded runs.
 
 ### P1 — essential private beta
 

@@ -4,7 +4,7 @@ import ast
 import difflib
 from pathlib import Path
 
-from .intelligence import MAX_FILE_BYTES, safe_path
+from .intelligence import MAX_FILE_BYTES, is_test_path, safe_path
 
 BLOCKED_MODULES = {"subprocess", "socket", "ctypes", "multiprocessing", "importlib", "shutil", "requests", "urllib", "http", "pickle"}
 BLOCKED_CALLS = {"exec", "eval", "compile", "__import__", "system", "popen", "remove", "unlink", "rmtree"}
@@ -12,17 +12,21 @@ REGRESSION_PATH = "tests/test_fixforge_regression.py"
 
 
 def validate_proposal(root: Path, originals: dict[str, str], proposal: dict, regression_path: str) -> list[dict]:
-    edits = proposal.get("edits")
+    return [*validate_production_edits(root, originals, proposal.get("edits")),
+            regression_change(proposal.get("regression"), originals, regression_path)]
+
+
+def validate_production_edits(root: Path, originals: dict[str, str], edits: object, *,
+                              protected_tests: frozenset[str] = frozenset()) -> list[dict]:
     if not isinstance(edits, list) or not 1 <= len(edits) <= 5:
         raise ValueError("A patch must change between one and five production files")
-    regression = proposal.get("regression")
     seen, files = set(), []
     for edit in edits:
         path, content = edit.get("path", ""), edit.get("content")
         safe_path(root, path)
         if path in seen or path not in originals or not path.endswith(".py"):
             raise ValueError("Edits must target distinct indexed Python files")
-        if path.startswith("tests/") or any(p.startswith("test") for p in Path(path).parts) or Path(path).name == "conftest.py":
+        if path in protected_tests or is_test_path(path):
             raise ValueError("Existing tests cannot be modified")
         if not isinstance(content, str) or len(content.encode()) > MAX_FILE_BYTES:
             raise ValueError("Patch content is missing or exceeds size limit")
@@ -34,12 +38,15 @@ def validate_proposal(root: Path, originals: dict[str, str], proposal: dict, reg
             raise ValueError(f"Proposed production edit is invalid Python at line {error.lineno or '?'}") from None
         seen.add(path)
         files.append(_change(path, originals[path], content, "modified"))
+    return files
+
+
+def regression_change(regression: object, originals: dict[str, str], path: str = REGRESSION_PATH) -> dict:
     try:
-        validate_regression(regression, originals, regression_path)
+        validate_regression(regression, originals, path)
     except SyntaxError as error:
         raise ValueError(f"Proposed regression is invalid Python at line {error.lineno or '?'}") from None
-    files.append(_change(regression_path, "", regression, "added"))
-    return files
+    return _change(path, "", regression, "added")
 
 
 def validate_regression(regression: object, originals: dict[str, str], path: str = REGRESSION_PATH) -> None:
@@ -60,6 +67,7 @@ def validate_regression(regression: object, originals: dict[str, str], path: str
 
 
 def _scan(source: str) -> ast.AST:
+    compile(source, "<fixforge-candidate>", "exec")
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

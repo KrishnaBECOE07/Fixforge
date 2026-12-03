@@ -7,6 +7,9 @@ from fixforge.engine import Engine
 from fixforge.fixtures import FIXTURES
 from fixforge.store import Store
 
+CLOUD_BUDGET = dict(openai_budget_microusd=1_000_000, openai_input_microusd_per_million=2_000_000,
+                    openai_output_microusd_per_million=8_000_000)
+
 
 @pytest.fixture
 def setup_engine(tmp_path: Path):

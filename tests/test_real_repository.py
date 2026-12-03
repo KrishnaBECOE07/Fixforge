@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import replace
+from difflib import unified_diff
 from zipfile import ZipFile
 
 import pytest
@@ -23,8 +24,10 @@ from fixforge.handoff import prepare_handoff
 from fixforge.sandbox import docker_available
 from fixforge.sandbox import run_tests as trusted_test_runner
 from fixforge.policy import REGRESSION_PATH
+from fixforge.providers import TransientProviderError
 from fixforge.publisher import _push_branch, run_git
 from fixforge.store import digest, verify_record
+from conftest import CLOUD_BUDGET
 
 
 def git(root, *args):
@@ -40,9 +43,15 @@ def pilot(tmp_path, monkeypatch, request):
     use_docker = mode == "docker"
     provider = "ollama" if mode.startswith("ollama") else "openai"
     supplied = mode.endswith("-supplied")
+    never_passes = mode in {"ollama-exhausted", "ollama-recovery-cap"}
+    correction = never_passes or mode in {"ollama-correction", "ollama-correction-supplied",
+                                          "ollama-weak-regression", "ollama-unrelated"}
     fixture = FIXTURES["payment-zero"]
     root = tmp_path / "pilot"
     (root / "tests").mkdir(parents=True)
+    if mode == "ollama-unrelated":
+        helper = "\n\ndef unrelated():\n    return 1\n"
+        fixture = replace(fixture, original=fixture.original + helper, replacement=fixture.replacement + helper)
     (root / fixture.path).write_text(fixture.original)
     (root / "tests" / "__init__.py").write_text("")
     (root / "tests" / "test_existing.py").write_text(fixture.existing_test)
@@ -59,7 +68,8 @@ def pilot(tmp_path, monkeypatch, request):
         git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
             "-c", "commit.gpgSign=false", "commit", "-m", "Pilot baseline")
     settings = Settings(data_dir=tmp_path / "data", api_key="test-only" if provider == "openai" else "",
-                        inference_provider=provider, repositories={"pilot": root})
+                        inference_provider=provider, repositories={"pilot": root},
+                        patch_format="unified_diff" if mode == "ollama-diff" else "provider_default", **CLOUD_BUDGET)
     proposal = dict(rationale=fixture.rationale, plan=["Capture the zero-value contract", "Apply the guard"],
                     edits=[dict(path=fixture.path, content=fixture.replacement)], regression=fixture.regression)
     if supplied:
@@ -75,19 +85,55 @@ def pilot(tmp_path, monkeypatch, request):
         ]}]}
         return io.BytesIO(json.dumps(response).encode())
 
-    def respond_locally(path, payload, timeout):
+    def respond_locally(path, payload, timeout, *, endpoint):
         if path == "/api/show":
             return {}
+        if path == "/api/tags":
+            return {"models": [{"name": settings.ollama_model, "digest": "d" * 64}]}
         assert path == "/api/chat"
-        assert ("regression" in payload["format"]["required"]) is not supplied
+        sent = json.loads(payload["messages"][1]["content"])
+        assert ("regression" in payload["format"]["required"]) == ("supplied_regression" not in sent)
         requests.append(payload["messages"][1]["content"])
-        exact_proposal = {**proposal, "edits": [dict(path=fixture.path, old=fixture.original, new=fixture.replacement)]}
-        return {"done": True, "done_reason": "stop", "message": {"role": "assistant", "content": json.dumps(exact_proposal)}}
+        if mode == "ollama-recovery-cap" and len(requests) == 2:
+            raise TransientProviderError("Local Ollama is temporarily unavailable.")
+        replacement, candidate = fixture.replacement, dict(proposal)
+        if never_passes:
+            replacement = replacement.replace("return 0.0", "return missing_default")
+        if len(requests) == 1:
+            if mode.startswith("ollama-correction"):
+                replacement = replacement.replace("return 0.0", "return missing_default")
+            if mode == "ollama-weak-regression":
+                candidate["regression"] = fixture.regression.replace("fee_rate(0, 0), 0.0", "fee_rate(100, 3), 0.03")
+                candidate["regression"] = candidate["regression"].replace("fee_rate(0, 2), 0.0", "fee_rate(100, 3), 0.03")
+            if mode == "ollama-unrelated":
+                candidate["regression"] = fixture.regression.replace("import fee_rate", "import unrelated")
+                candidate["regression"] = candidate["regression"].replace("fee_rate(0, 0)", "unrelated()").replace("fee_rate(0, 2)", "unrelated()")
+        else:
+            assert correction
+            feedback = sent["verification_feedback"]
+            if mode.startswith("ollama-correction") or never_passes:
+                assert feedback["stage"] == "verify" and feedback["exceptions"] == ["NameError"]
+                assert sent["supplied_regression"].rstrip("\n") == fixture.regression.rstrip("\n")
+            else:
+                assert feedback["stage"] == "reproduce" and "supplied_regression" not in sent
+            if "supplied_regression" in sent:
+                candidate.pop("regression", None)
+        if mode == "ollama-diff":
+            candidate.pop("edits")
+            candidate["unified_diff"] = "".join(unified_diff(
+                fixture.original.splitlines(True), replacement.splitlines(True),
+                fromfile=f"a/{fixture.path}", tofile=f"b/{fixture.path}",
+            ))
+        else:
+            candidate["edits"] = [dict(path=fixture.path, old=fixture.original, new=replacement)]
+        return {"done": True, "done_reason": "stop", "prompt_eval_count": 100, "eval_count": 50,
+                "message": {"role": "assistant", "content": json.dumps(candidate)}}
 
     if provider == "ollama":
         monkeypatch.setattr("fixforge.providers.ollama_request", respond_locally)
     else:
         monkeypatch.setattr("urllib.request.urlopen", respond)
+        monkeypatch.setattr("fixforge.api.check_openai_model", lambda _: None)
 
     def fixed_runner(workspace, trusted_demo, image, label):
         assert trusted_demo is False  # The engine selected the required non-demo boundary.
@@ -99,7 +145,11 @@ def pilot(tmp_path, monkeypatch, request):
         assert docker_available(), "Docker integration needs a running Linux engine"
     else:
         monkeypatch.setattr("fixforge.api.docker_available", lambda: True)
-        monkeypatch.setattr("fixforge.engine.resolve_docker_image", lambda _: ("sha256:" + "a" * 64, "amd64"))
+        def resolve_image(_):
+            return "sha256:" + "a" * 64, "amd64"
+
+        monkeypatch.setattr("fixforge.api.resolve_docker_image", resolve_image)
+        monkeypatch.setattr("fixforge.engine.resolve_docker_image", resolve_image)
         monkeypatch.setattr("fixforge.engine.run_tests", fixed_runner)
     with TestClient(create_app(settings)) as client:
         issue = {"repository_id": "pilot", "title": fixture.title, "body": fixture.body}
@@ -122,7 +172,7 @@ def pilot(tmp_path, monkeypatch, request):
             assert not requests
         response = client.post("/api/runs", json={**issue, "provider": provider,
                                                  "source_review_sha256": disclosure["sha256"]})
-        assert response.status_code == 202
+        assert response.status_code == 202, response.json()
         assert response.json()["reviewed_model"] == disclosure["model"]
         run_id = response.json()["id"]
         deadline = time.monotonic() + (150 if use_docker else 20)
@@ -131,13 +181,15 @@ def pilot(tmp_path, monkeypatch, request):
             if run["status"] not in {"queued", "running"}:
                 break
             time.sleep(.05)
-        if run["status"] != "review":
+        expected = "failed" if never_passes else "review"
+        if run["status"] != expected:
             logs = "\n".join(f"{check['label']} ({check['runner']}, exit {check['exit_code']}, "
                              f"timed out: {check['timed_out']})\n{check['log'][-4000:]}" for check in run["checks"])
             pytest.fail(f"Repair status: {run['status']}. {run['error'] or 'Verification did not reach review.'}\n{logs}",
                         pytrace=False)
         assert (root / fixture.path).read_text() == fixture.original
-        assert len(requests) == 1
+        expected_requests = {"ollama-recovery-cap": 4, "ollama-exhausted": 3}
+        assert len(requests) == expected_requests.get(mode, 2 if correction else 1)
         assert json.loads(requests[0]) == disclosure["input"]
         assert run["provider_record"]["disclosure"] == {
             "sha256": disclosure["sha256"],
@@ -146,6 +198,49 @@ def pilot(tmp_path, monkeypatch, request):
         assert run["integrity_valid"]
         yield client, root, run, settings
 
+
+@pytest.mark.parametrize("pilot", ["ollama-correction", "ollama-correction-supplied", "ollama-weak-regression", "ollama-unrelated"],
+                         indirect=True)
+def test_repair_correction_records_both_attempts_and_locks_a_reproducing_test(pilot):
+    _, _, run, _ = pilot
+    first, second = run["repair_attempts"]
+    assert first["verification"] == "failed" and second["verification"] == "passed"
+    assert first["provider"]["request_id"] != second["provider"]["request_id"]
+    assert first["provider"]["model_version"] == second["provider"]["model_version"] == "d" * 64
+    assert first["provider"]["duration_ms"] >= 0
+    assert first["provider"]["prompt_version"] and first["provider"]["template_sha256"]
+    assert run["provider_record"]["usage"]["total_tokens"] == 300
+    assert run["provider_record"]["attempts"] == 2
+    assert second["patch_sha256"] == run["evidence"]["patch_sha256"]
+    if first["stage"] == "verify":
+        assert first["regression_sha256"] == second["regression_sha256"]
+        assert first["patch_sha256"] != second["patch_sha256"]
+    else:
+        assert first["stage"] == "reproduce" and first["regression_sha256"] != second["regression_sha256"]
+
+
+@pytest.mark.parametrize("pilot", ["ollama-diff"], indirect=True)
+def test_unified_diff_provider_runs_the_full_verification_path(pilot):
+    _, _, run, _ = pilot
+    assert run["provider_record"]["edit_format"] == "unified_diff"
+    assert all(check["assessment"]["accepted"] for check in run["checks"])
+
+
+@pytest.mark.parametrize("pilot", ["ollama-exhausted"], indirect=True)
+def test_persistent_bad_candidates_stop_at_the_correction_limit(pilot):
+    _, _, run, _ = pilot
+    assert run["status"] == "failed" and run["evidence"] is None
+    assert [attempt["verification"] for attempt in run["repair_attempts"]] == ["failed"] * 3
+    assert len({attempt["regression_sha256"] for attempt in run["repair_attempts"]}) == 1
+
+
+@pytest.mark.parametrize("pilot", ["ollama-recovery-cap"], indirect=True)
+def test_retrying_a_transient_request_preserves_the_remaining_candidate_limit(pilot):
+    _, _, run, _ = pilot
+    assert run["job_attempt"] == 2 and run["evidence"] is None
+    assert [attempt["verification"] for attempt in run["repair_attempts"]] == [
+        "failed", "transient_failure", "failed", "failed",
+    ]
 
 @pytest.mark.skipif(os.getenv("FIXFORGE_TEST_DOCKER") != "1", reason="requires a pre-pulled image and Linux Docker")
 @pytest.mark.parametrize("pilot", ["docker"], indirect=True)
@@ -179,9 +274,8 @@ def test_supplied_regression_is_preserved_through_verification_and_export(pilot)
     assert len(run["checks"]) == 4
     assert all(check["assessment"]["accepted"] for check in run["checks"])
     regression = run["supplied_regression"]
-    workspace = settings.data_dir / "workspaces" / run["id"]
-    for snapshot in ("original", "patched", "rollback"):
-        assert (workspace / snapshot / REGRESSION_PATH).read_text() == regression
+    assert next(file for file in run["files"] if file["path"] == REGRESSION_PATH)["after"] == regression
+    assert not (settings.data_dir / "workspaces" / "live" / f"{run['id']}-{run['job_attempt']}").exists()
     assert not (root / REGRESSION_PATH).exists()
     exported = client.get(f"/api/runs/{run['id']}/export/patch").text
     assert exported.endswith("\\ No newline at end of file\n")
@@ -224,7 +318,17 @@ def test_workbench_publication_requires_approval_and_exact_destination(pilot, mo
     with TestClient(create_app(configured)) as workbench:
         assert workbench.get(f"{path}/publication-preview").status_code == 409
         assert workbench.post(f"{path}/publication", json={"sha256": "0" * 64}).status_code == 409
-        approved = approve(client, run)
+        target_review = workbench.get(path).json()["review_publication_target"]
+        assert target_review["repo"] == target.repo
+        wrong_target = workbench.post(f"{path}/review", json={"decision": "approve",
+                                      "patch_sha256": run["evidence"]["patch_sha256"],
+                                      "publication_target_sha256": "0" * 64})
+        assert wrong_target.status_code == 409
+        approval = workbench.post(f"{path}/review", json={"decision": "approve",
+                                 "patch_sha256": run["evidence"]["patch_sha256"],
+                                 "publication_target_sha256": target_review["sha256"]})
+        assert approval.status_code == 200
+        approved = approval.json()
         response = workbench.get(f"{path}/publication-preview")
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert "test-publisher-token" not in response.text
@@ -237,16 +341,20 @@ def test_workbench_publication_requires_approval_and_exact_destination(pilot, mo
         confirmation = {"sha256": preview["sha256"]}
         targets["pilot"] = GitHubTarget(target.repo, "release")
         changed = workbench.post(f"{path}/publication", json=confirmation)
-        assert changed.status_code == 409 and "details changed" in changed.json()["detail"]
+        assert changed.status_code == 409 and "destination was not approved" in changed.json()["detail"]
         targets["pilot"] = target
         assert workbench.post(f"{path}/publication", json={}).status_code == 422
         assert workbench.post(f"{path}/publication", json=confirmation,
                               headers={"origin": "https://other.example"}).status_code == 403
         assert not calls
         assert workbench.post(f"{path}/publication", json=confirmation).json() == result
+        recorded = workbench.get(path).json()
+        assert recorded["publication"] == result and recorded["integrity_valid"]
         assert calls == [(configured, run["id"])]
 
     with TestClient(create_app(replace(configured, github_publish_token=""))) as unconfigured:
+        assert unconfigured.get(path).json()["publication"] == result
+        assert unconfigured.get("/api/config").json()["github_publish_configured"] is False
         missing_token = unconfigured.get(f"{path}/publication-preview")
         assert missing_token.status_code == 409
         assert "FIXFORGE_GITHUB_PUBLISH_TOKEN" in missing_token.json()["detail"]
