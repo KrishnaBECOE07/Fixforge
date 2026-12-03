@@ -43,6 +43,7 @@ jobs:
           cache-dependency-path: requirements.lock
       - run: python -m pip install -r requirements.lock
       - run: docker pull python:3.11-slim
+      - run: python -c "from fixforge.sandbox import docker_security_profile, resolve_docker_image, runner_env; print(docker_security_profile(runner_env())); print(resolve_docker_image('python:3.11-slim'))"
       - run: python -m pytest -q tests/test_real_repository.py -k test_docker_runs_all_four_gates
         env:
           FIXFORGE_TEST_DOCKER: '1'
