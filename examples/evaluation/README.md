@@ -36,6 +36,26 @@ The paired comparison uses `regression` and `complete` on the same case and seed
 
 The report includes eligible and pending trials, independent resolution rate, policy-valid patch rate, regression pass rate, mean candidate attempts for independently successful repairs, recorded repair time, and input/output token totals with usage coverage. A regression pass is a passing patched workbench suite. Independent resolution requires a review-ready patch that also passes the held-out acceptance suite. Repair time covers recorded worker execution. The artificial fixtures measure these specified behaviors and support comparisons on this corpus.
 
+## Three-case live pilot
+
+On 3 December 2026, local `qwen3:4b` ran all five configurations on `shipment_count`, `normalize_zone`, and `parcel_volume`, with one repetition per case. All 15 trials were scored. Ollama reported token counts for all 19 generation requests.
+
+| Configuration | Independently resolved | Valid production patch | Regression passed | Mean attempts for resolved repairs | Mean repair time | Total tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Basic | 1/3 | 2/3 | 1/3 | 1.00 | 27.0 s | 2,803 |
+| Indexed | 2/3 | 2/3 | 2/3 | 1.00 | 26.4 s | 2,667 |
+| Regression | 1/3 | 3/3 | 1/3 | 1.00 | 34.7 s | 3,315 |
+| Feedback | 3/3 | 3/3 | 3/3 | 1.67 | 49.1 s | 5,724 |
+| Complete | 2/3 | 3/3 | 2/3 | 1.00 | 43.2 s | 5,769 |
+
+The feedback configuration corrected rejected candidates for `normalize_zone` and `parcel_volume`. Both second candidates passed independent tests. Complete FixForge resolved one more matched case than the one-candidate regression configuration. Both of its successful repairs passed on the first candidate. The 450-trial matrix is needed to estimate the effect of self-correction across the full corpus.
+
+This pilot used model digest `359d7dd4bcdab3d86b87d73ac27966f4dbb9f5efdfcc75d34a8764a09474fae7` and Docker image `sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535` on amd64. The pilot used corpus fingerprint `c8c56154d91f3f825c292d83b4e49b5bc9d583ffee66dcc9c9d492d79f5b666d` and runner fingerprint `dfe12b91cc0ed99de8ac5601dd0d8e3410d3a2235b264e31d0eaef2af5594c31`.
+
+```text
+python -m examples.evaluation.run --case shipment_count --case normalize_zone --case parcel_volume --repeats 1 --model qwen3:4b
+```
+
 ## Historical four-case evaluation
 
 The original evaluation used four functional defects from two small standard-library repositories.
