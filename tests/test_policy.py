@@ -94,6 +94,6 @@ def test_docker_is_restricted_without_a_host_fallback(tmp_path):
     assert all(flag in command for flag in ["--network=none", "--read-only", "--cap-drop=ALL", "--user=65534:65534", "--pull=never", "--memory=256m", "--pids-limit=64"])
     assert not any("docker.sock" in part for part in command)
     assert all("readonly" in command[i + 1] for i, flag in enumerate(command) if flag == "--mount")
-    assert command[-6:] == ["--entrypoint=python", image_id, "-I", "-B", "/harness.py", "/workspace"]
+    assert command[-7:] == ["--entrypoint=python", image_id, "-I", "-B", "-u", "/harness.py", "/workspace"]
     with pytest.raises(ValueError, match="resolved"):
         docker_command(tmp_path, "python:3.11-slim", "test-container")
