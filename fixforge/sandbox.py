@@ -70,14 +70,15 @@ def resolve_docker_image(reference: str) -> tuple[str, str]:
 def docker_command(workspace: Path, image: str, name: str) -> list[str]:
     if not IMAGE_ID.fullmatch(image):
         raise ValueError("Sandbox execution requires a resolved SHA-256 image ID")
-    return ["docker", "run", "--rm", "--pull=never", "--name", name,
+    return ["docker", "run", "--pull=never", "--name", name,
+            "--log-driver=local", "--log-opt=max-size=1m", "--log-opt=max-file=1", "--log-opt=compress=false",
             "--network=none", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m", "--cpus=1",
             "--user=65534:65534", "--tmpfs=/tmp:rw,noexec,nosuid,size=32m",
             "--mount", f"type=bind,source={workspace.resolve()},target=/workspace,readonly",
             "--mount", f"type=bind,source={HARNESS.resolve()},target=/harness.py,readonly",
             "--workdir=/workspace", "--entrypoint=python", image,
-            "-I", "-B", "/harness.py", "/workspace"]
+            "-I", "-B", "-u", "/harness.py", "/workspace"]
 
 
 def cleanup_interrupted_tests(run_id: str, attempt: int) -> None:
@@ -90,6 +91,19 @@ def cleanup_interrupted_tests(run_id: str, attempt: int) -> None:
                        check=False, env=runner_env())
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def _test_output(raw: bytes) -> tuple[dict | None, str]:
+    log = raw.decode("utf-8", errors="replace")[-MAX_LOG:]
+    report = None
+    for line in log.splitlines():
+        if line.startswith("FIXFORGE_RESULT="):
+            try:
+                report = json.loads(line.split("=", 1)[1])
+            except json.JSONDecodeError:
+                pass
+    display = "\n".join(line for line in log.splitlines() if not line.startswith("FIXFORGE_RESULT="))
+    return report, display
 
 
 def run_tests(workspace: Path, trusted_demo: bool, image: str, label: str) -> dict:
@@ -118,6 +132,7 @@ def run_tests(workspace: Path, trusted_demo: bool, image: str, label: str) -> di
 
     reader = threading.Thread(target=consume, daemon=True)
     reader.start()
+    report, display_log = None, ""
     try:
         if control is None:
             process.wait(timeout=30)
@@ -134,27 +149,33 @@ def run_tests(workspace: Path, trusted_demo: bool, image: str, label: str) -> di
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
-        if process.poll() is None:
-            process.kill()
-        if not trusted_demo:
-            # Kill the container as well as the CLI on timeout; don't leave a runaway workload.
-            try:
-                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=8, check=False, env=env)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        process.wait(timeout=5)
-        reader.join(timeout=3)
-        if process.stdout:
-            process.stdout.close()
-    log = b"".join(chunks).decode("utf-8", errors="replace")[-MAX_LOG:]
-    report = None
-    for line in log.splitlines():
-        if line.startswith("FIXFORGE_RESULT="):
-            try:
-                report = json.loads(line.split("=", 1)[1])
-            except json.JSONDecodeError:
-                pass
-    display_log = "\n".join(line for line in log.splitlines() if not line.startswith("FIXFORGE_RESULT="))
+        stopped = process.poll() is None
+        try:
+            if stopped:
+                process.kill()
+            process.wait(timeout=5)
+            reader.join(timeout=3)
+            if process.stdout:
+                process.stdout.close()
+            report, display_log = _test_output(b"".join(chunks))
+            if not trusted_demo and not stopped and report is None and process.returncode in {0, 1}:
+                # Docker Desktop can finish the attached stream before delivering its last frame.
+                # The retained container keeps a bounded copy until explicit cleanup.
+                try:
+                    result = subprocess.run(["docker", "logs", "--tail", "200", name], stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT, timeout=5, check=False, env=env)
+                    if result.returncode == 0:
+                        recovered, recovered_log = _test_output(result.stdout)
+                        if recovered is not None:
+                            report, display_log = recovered, recovered_log
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        finally:
+            if not trusted_demo:
+                try:
+                    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=8, check=False, env=env)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
     return dict(label=label, exit_code=process.returncode, timed_out=timed_out, report=report,
                 passed=not timed_out and process.returncode == 0 and bool(isinstance(report, dict) and report.get("successful") and type(report.get("tests")) is int and report["tests"] > 0),
                 duration_ms=round((time.monotonic() - started) * 1000), log=display_log,

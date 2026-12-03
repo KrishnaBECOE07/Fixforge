@@ -263,7 +263,7 @@ def test_missing_ollama_model_is_reported_before_queueing(tmp_path, monkeypatch,
     monkeypatch.setattr("fixforge.api.docker_available", lambda: True)
     monkeypatch.setattr("fixforge.api.resolve_docker_image", lambda _: ("sha256:" + "a" * 64, "amd64"))
 
-    def no_model(model):
+    def no_model(model, endpoint):
         raise ValueError("The configured Ollama model is missing.")
 
     monkeypatch.setattr("fixforge.api.check_ollama_model", no_model)
@@ -301,7 +301,7 @@ def test_preflight_reports_independent_checks_and_keeps_source_preview_available
 
 def test_preflight_success_cannot_bypass_changed_docker_image(tmp_path, monkeypatch, preview_repository):
     source, issue = preview_repository
-    monkeypatch.setattr("fixforge.api.check_ollama_model", lambda model: None)
+    monkeypatch.setattr("fixforge.api.check_ollama_model", lambda model, endpoint: None)
     monkeypatch.setattr("fixforge.api.docker_available", lambda: True)
     monkeypatch.setattr("fixforge.api.resolve_docker_image", lambda _: ("sha256:" + "a" * 64, "amd64"))
     settings = Settings(data_dir=tmp_path / "data", repositories={"pilot": source}, inference_provider="ollama")
@@ -353,7 +353,7 @@ def test_system_diagnostics_share_preflight_and_check_only_registered_targets(tm
     source, _ = preview_repository
     settings = Settings(data_dir=tmp_path / "data", repositories={"pilot": source},
                         github_targets={"pilot": GitHubTarget("owner/project", "main")})
-    monkeypatch.setattr("fixforge.api.check_ollama_model", lambda _: None)
+    monkeypatch.setattr("fixforge.api.check_ollama_model", lambda model, endpoint: None)
     monkeypatch.setattr("fixforge.api.docker_available", lambda: False)
     publishing = []
     monkeypatch.setattr("fixforge.api.check_publication_access", lambda _settings, repo: publishing.append(repo))

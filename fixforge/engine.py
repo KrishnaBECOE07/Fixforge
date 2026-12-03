@@ -12,8 +12,9 @@ from .disclosure import contains_credential, prepare_disclosure, require_review
 from .fixtures import FIXTURES
 from .intelligence import index_repository, is_test_path, legacy_disclosure_order, read_sources, safe_path
 from .jobs import Worker
-from .policy import REGRESSION_PATH, validate_proposal, validate_regression
-from .providers import ProviderResponseError, ProviderTimeoutError, TransientProviderError, propose
+from .policy import REGRESSION_PATH, regression_change, validate_production_edits
+from .providers import (OllamaModelUnavailable, OllamaUnavailable, ProviderResponseError, ProviderTimeoutError,
+                        TransientProviderError, propose)
 from .proposals import parse_proposal
 from .provenance import assert_source_current, capture_source, source_revision
 from .sandbox import SandboxUnavailable, harness_fingerprint, resolve_docker_image, run_tests, test_control
@@ -25,6 +26,23 @@ FEEDBACK_EXCEPTIONS = {"AssertionError", "AttributeError", "IndexError", "KeyErr
                        "TypeError", "ValueError", "ZeroDivisionError", "RuntimeError", "ImportError",
                        "ModuleNotFoundError", "SyntaxError"}
 TRANSIENT_ERRORS = (TransientProviderError, SandboxUnavailable)
+
+
+def repair_failure_kind(exc: Exception, stage: str) -> str:
+    if isinstance(exc, (OllamaUnavailable, OllamaModelUnavailable, SandboxUnavailable, OSError, sqlite3.Error)):
+        return "infrastructure_failure"
+    if isinstance(exc, TransientProviderError):
+        return "inference_failure"
+    if isinstance(exc, ProviderResponseError):
+        stop = exc.provider_record.get("stop_reason")
+        return "patch_generation_failure" if stop in {"stop", "completed"} else "inference_failure"
+    if not isinstance(exc, (ValueError, SyntaxError)):
+        return "infrastructure_failure"
+    if stage in {"plan", "patch"}:
+        return "patch_generation_failure"
+    if stage in {"reproduce", "verify", "replay"}:
+        return "verification_failure"
+    return "infrastructure_failure"
 
 
 def failure_message(exc: Exception) -> str:
@@ -61,6 +79,18 @@ class Engine:
         """Synchronous entry point for an individual queued repair."""
         self.worker.work_once(run_id)
 
+    def _disclose(self, run: dict, files: dict, index: list, revision: dict) -> dict:
+        return prepare_disclosure(self.settings, run, files, index, revision)
+
+    def _capture(self, repository: Path, destination: Path | None = None) -> tuple[dict, dict]:
+        return capture_source(repository, destination)
+
+    def _check_source(self, repository: Path, revision: dict) -> None:
+        assert_source_current(repository, revision)
+
+    def _generate(self, run: dict, disclosure: dict, on_request, feedback, locked) -> dict:
+        return propose(self.settings, run, disclosure, on_request, feedback, locked)
+
     def _run_job(self, run_id: str) -> str | None:
         started = time.monotonic()
         try:
@@ -68,13 +98,22 @@ class Engine:
         except (JobStopped, sqlite3.Error):
             raise
         except TRANSIENT_ERRORS as exc:
+            prior = self.store.get(run_id).get("prior_execution_ms", 0)
+            duration = prior + round((time.monotonic() - started) * 1000)
             self.store.update(run_id, provider_timed_out=isinstance(exc, ProviderTimeoutError),
-                              duration_ms=round((time.monotonic() - started) * 1000))
+                              failure_kind=repair_failure_kind(exc, ""),
+                              prior_execution_ms=duration, duration_ms=duration)
             return failure_message(exc)
         except Exception as exc:
             message = failure_message(exc)
+            current = self.store.get(run_id)
+            failure_kind = repair_failure_kind(exc, current["stage"])
+            last = (current.get("repair_attempts") or [{}])[-1]
+            if last.get("job_attempt") == current.get("job_attempt") and last.get("verification") == "failed":
+                failure_kind = last.get("failure_kind") or failure_kind
             self.store.event(run_id, "failed", "Verification stopped", message, status="failed", error=message,
-                             duration_ms=round((time.monotonic() - started) * 1000))
+                             failure_kind=failure_kind,
+                             duration_ms=current.get("prior_execution_ms", 0) + round((time.monotonic() - started) * 1000))
         return None
 
     def _execute(self, run_id: str, started: float) -> None:
@@ -102,12 +141,12 @@ class Engine:
             repository = (self.settings.repositories or {}).get(run["repository_id"])
             if repository is None:
                 raise ValueError("Repository is not in the server allowlist")
-            files, revision = capture_source(repository, original)
+            files, revision = self._capture(repository, original)
         issue = run["title"] + " " + run["body"]
         index = index_repository(files, issue, revision_key=revision["identity_sha256"])
         disclosure = None
         if not demo:
-            disclosure = prepare_disclosure(self.settings, run, files, index, revision)
+            disclosure = self._disclose(run, files, index, revision)
             if run.get("review_policy_version") is None and run.get("source_review_sha256") != disclosure["sha256"]:
                 disclosure = prepare_disclosure(self.settings, run, files, legacy_disclosure_order(index, files, issue),
                                                 revision, legacy=True)
@@ -164,7 +203,7 @@ class Engine:
         proposal, changes, checks, attempts = self._repair(
             run, files, original, root, disclosure, baseline, targets, execute_check)
         if not demo:
-            assert_source_current(repository, revision)
+            self._check_source(repository, revision)
         provider = self.store.get(run_id)["provider_record"]
         self.store.event(run_id, "evidence", "Sealing the verification record",
                          "Binding the source snapshot, exact patch, test output, attempts and event history.")
@@ -190,7 +229,8 @@ class Engine:
         evidence["manifest_sha256"] = digest(evidence)
         self.store.event(run_id, "review", "Ready for human review",
                          "Verification contracts passed. Review the diff and evidence before recording a decision.",
-                         status="review", evidence=evidence, duration_ms=round((time.monotonic() - started) * 1000))
+                         status="review", evidence=evidence,
+                         duration_ms=run.get("prior_execution_ms", 0) + round((time.monotonic() - started) * 1000))
 
     def _repair(self, run, files, original, root, disclosure, baseline, targets, execute_check):
         run_id, demo = run["id"], run["provider"] == "demo"
@@ -243,7 +283,7 @@ class Engine:
                 if demo:
                     raw = propose(self.settings, run, disclosure)
                 else:
-                    raw = propose(self.settings, run, disclosure, record_request, feedback, locked)
+                    raw = self._generate(run, disclosure, record_request, feedback, locked)
                 if not isinstance(raw, dict):
                     raise ValueError("Repair proposal must be an object")
                 attempt["provider"] = raw.get("_provider") or {
@@ -255,16 +295,23 @@ class Engine:
                 self.store.checkpoint(run_id)
                 proposal = parse_proposal({k: v for k, v in raw.items() if k != "_provider"})
                 attempt.update(rationale=proposal["rationale"], plan=proposal["plan"])
+                stage = "patch"
+                production = validate_production_edits(original, files, proposal["edits"])
+                if not demo:
+                    reviewed = {entry["path"] for entry in disclosure["input"]["untrusted_repository"]}
+                    if any(edit["path"] not in reviewed for edit in production):
+                        raise ValueError("The patch targets a file outside the reviewed model input.")
+                attempt["production_patch_sha256"] = digest(production)
+                stage = "reproduce"
                 if regression is not None and proposal["regression"] != regression:
                     raise ValueError("The repair proposal changed the fixed regression.")
                 candidate_test = proposal["regression"]
                 attempt["regression_sha256"] = digest(candidate_test)
+                regression_edit = regression_change(candidate_test, files)
                 if reproduction is None:
-                    stage = "reproduce"
                     self.store.event(run_id, stage, "Testing the failure hypothesis",
                                      "The proposed test must demonstrate the reported failure on the original code.",
                                      rationale=proposal["rationale"], plan=proposal["plan"])
-                    validate_regression(candidate_test, files)
                     test_path = safe_path(original, REGRESSION_PATH)
                     test_path.parent.mkdir(parents=True, exist_ok=True)
                     test_path.write_text(candidate_test, encoding="utf-8")
@@ -288,13 +335,10 @@ class Engine:
                 self.store.event(run_id, stage, "Applying the candidate patch",
                                  "Checking syntax, allowed paths, and exact source before applying the production edits.",
                                  rationale=proposal["rationale"], plan=proposal["plan"])
-                changes = validate_proposal(original, files, proposal, REGRESSION_PATH)
+                changes = [*production, regression_edit]
                 attempt["patch_sha256"] = digest(changes)
                 if not demo:
-                    reviewed = {entry["path"] for entry in disclosure["input"]["untrusted_repository"]}
-                    edited = {change["path"] for change in changes if change["kind"] == "modified"}
-                    if not edited <= reviewed:
-                        raise ValueError("The patch targets a file outside the reviewed model input.")
+                    edited = {change["path"] for change in production}
                     if supplied is None:
                         for row in reproduction["report"]["outcomes"].values():
                             if row["outcome"] in {"failed", "error"} and not any(
@@ -337,6 +381,7 @@ class Engine:
             except Exception as exc:
                 if hasattr(exc, "provider_record"):
                     attempt["provider"] = exc.provider_record
+                attempt["failure_kind"] = repair_failure_kind(exc, stage)
                 reason = failure_message(exc)
                 transient = isinstance(exc, TRANSIENT_ERRORS)
                 if (transient or number == maximum

@@ -134,6 +134,25 @@ def test_ollama_reports_provider_deadlines(monkeypatch):
         ollama_request("/api/chat", {}, timeout=5)
 
 
+def test_ollama_accepts_a_configured_loopback_port(monkeypatch):
+    def offline(host, port, *, timeout):
+        assert (host, port, timeout) == ("127.0.0.1", 11435, 5)
+        raise AssertionError("Reached configured loopback address")
+
+    monkeypatch.setattr("fixforge.providers.http.client.HTTPConnection", offline)
+    with pytest.raises(AssertionError, match="configured loopback"):
+        ollama_request("/api/tags", None, timeout=5, endpoint="http://localhost:11435")
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://192.0.2.1:11434", "https://localhost:11434", "http://user:pass@127.0.0.1:11434",
+    "http://127.0.0.1:11434/api", "http://localhost:70000", "http://localhost:0", "http://localhost:11434?proxy=1",
+])
+def test_ollama_rejects_endpoints_outside_its_local_http_boundary(tmp_path, endpoint):
+    with pytest.raises(ValueError, match="loopback HTTP origin"):
+        Settings(data_dir=tmp_path, ollama_endpoint=endpoint)
+
+
 @pytest.mark.parametrize("url", ["http://github.com/a/b/issues/1", "https://evil.example/a/b/issues/1", "https://github.com/a/../issues/1", "https://github.com/a/b/pull/1", "https://github.com/a/b/issues/1?token=secret"])
 def test_github_reader_cannot_fetch_arbitrary_urls(url):
     with pytest.raises(ValueError, match="GitHub issue URL"):
@@ -289,7 +308,7 @@ def test_ollama_sends_only_reviewed_input_to_loopback(tmp_path, monkeypatch):
 
 
 def test_ollama_blocks_remote_model_before_disclosing_source(tmp_path, monkeypatch):
-    def remote_model(path, payload, timeout):
+    def remote_model(path, payload, timeout, *, endpoint):
         assert path == "/api/show" and payload == {"model": DEFAULT_OLLAMA_MODEL}
         return {"remote_model": "example", "remote_host": "https://example.invalid"}
 
@@ -299,7 +318,7 @@ def test_ollama_blocks_remote_model_before_disclosing_source(tmp_path, monkeypat
 
 
 def test_ollama_keeps_usage_when_generation_hits_output_limit(tmp_path, monkeypatch):
-    def incomplete(path, payload, timeout):
+    def incomplete(path, payload, timeout, *, endpoint):
         return {} if path == "/api/show" else {
             "done": True, "done_reason": "length", "prompt_eval_count": 12, "eval_count": 256,
         }

@@ -208,7 +208,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def check_model(provider: InferenceProvider) -> None:
         if provider == "ollama":
-            check_ollama_model(settings.ollama_model)
+            check_ollama_model(settings.ollama_model, settings.ollama_endpoint)
         else:
             if not settings.api_key.strip():
                 raise ValueError("Configure OPENAI_API_KEY in .env first")

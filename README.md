@@ -4,7 +4,7 @@
 
 The workbench runs the original test suite, reproduces the defect with a new regression, checks the patch, then restores the original code and confirms the same failure returns. Reviewers can inspect the diff, named test outcomes, and source revision before approving the exact patch. An approved repository repair can then be published as a GitHub draft PR.
 
-[Quick start](#quick-start) · [Workbench preview](#workbench-preview) · [Four-case evaluation](examples/evaluation/README.md) · [Published billing repair](https://github.com/KrishnaBECOE07/Fixforge/pull/12) · [Architecture](docs/ARCHITECTURE.md)
+[Quick start](#quick-start) · [Workbench preview](#workbench-preview) · [Repair benchmark](examples/evaluation/README.md) · [Published billing repair](https://github.com/KrishnaBECOE07/Fixforge/pull/12) · [Architecture](docs/ARCHITECTURE.md)
 
 ## Workbench preview
 
@@ -70,6 +70,7 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 - Local Git handoff for an approved repair at a clean commit, with the patch and evidence in one ZIP.
 - Explicit publication of an approved repair to GitHub as a draft pull request from the workbench or CLI. The repair record saves the confirmed PR link.
 - The Benchmark Lab displays the published four-case evaluation alongside separate local AI outcomes and curated challenges. Local results show model and regression author, how many runs reached review, where they stopped, p50 and p95 times, and token totals when recorded.
+- The resumable benchmark CLI compares five repair configurations across 30 Python defects. It runs independent acceptance tests in Docker and reports infrastructure incidents separately from scored repairs. [Benchmark method and commands](examples/evaluation/README.md)
 - Repositories shows each registered checkout’s Git revision, working tree, Python file count, GitHub mapping, and recorded AI repairs. Settings runs the same preflight checks and verifies read access to the configured GitHub base branch.
 
 ## Try a real repository

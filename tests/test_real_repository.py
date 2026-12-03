@@ -85,7 +85,7 @@ def pilot(tmp_path, monkeypatch, request):
         ]}]}
         return io.BytesIO(json.dumps(response).encode())
 
-    def respond_locally(path, payload, timeout):
+    def respond_locally(path, payload, timeout, *, endpoint):
         if path == "/api/show":
             return {}
         if path == "/api/tags":

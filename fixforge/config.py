@@ -10,6 +10,18 @@ from typing import Literal
 ROOT = Path(__file__).resolve().parent.parent
 InferenceProvider = Literal["openai", "ollama"]
 DEFAULT_OLLAMA_MODEL = "qwen3:4b"
+DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
+
+
+def ollama_endpoint(value: str) -> str:
+    """Return an HTTP origin pinned to an IP loopback address."""
+    match = (re.fullmatch(r"http://(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?/?", value, re.IGNORECASE)
+             if isinstance(value, str) else None)
+    port = int(match.group(2) or "11434") if match else 0
+    if not 1 <= port <= 65535:
+        raise ValueError("Ollama endpoint must be a loopback HTTP origin such as http://127.0.0.1:11434.")
+    address = "[::1]" if match.group(1) == "[::1]" else "127.0.0.1"
+    return f"http://{address}:{port}"
 
 
 def load_env() -> None:
@@ -52,6 +64,10 @@ class Settings:
     provider_timeout_seconds: int = 90
     inference_provider: InferenceProvider = "ollama"
     ollama_model: str = DEFAULT_OLLAMA_MODEL
+    ollama_endpoint: str = DEFAULT_OLLAMA_ENDPOINT
+    ollama_seed: int = 0
+    ollama_temperature: float = 0
+    ollama_model_digest: str | None = None
     ollama_timeout_seconds: int = 300
     github_targets: dict[str, GitHubTarget] | None = None
     github_publish_token: str = field(default="", repr=False)
@@ -64,6 +80,11 @@ class Settings:
     openai_output_microusd_per_million: int = 0
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "ollama_endpoint", ollama_endpoint(self.ollama_endpoint))
+        if type(self.ollama_temperature) not in {float, int} or not 0 <= self.ollama_temperature <= 1:
+            raise ValueError("Ollama temperature must be between 0 and 1")
+        if self.ollama_model_digest is not None and not re.fullmatch(r"[a-f0-9]{64}", self.ollama_model_digest):
+            raise ValueError("Ollama model digest must be a SHA-256 digest")
         if self.inference_provider not in {"openai", "ollama"}:
             raise ValueError("FIXFORGE_INFERENCE_PROVIDER must be openai or ollama")
         for name, low, high in (("max_context_chars", 1000, 120_000),
@@ -72,7 +93,8 @@ class Settings:
                                 ("ollama_timeout_seconds", 5, 600),
                                 ("max_concurrent_jobs", 1, 8),
                                 ("queue_capacity", self.max_concurrent_jobs, 100),
-                                ("repair_attempts", 2, 3),
+                                ("repair_attempts", 1, 3),
+                                ("ollama_seed", 0, 2**31 - 1),
                                 ("openai_budget_microusd", 0, 1_000_000_000_000),
                                 ("openai_input_microusd_per_million", 0, 1_000_000_000),
                                 ("openai_output_microusd_per_million", 0, 1_000_000_000)):
@@ -122,6 +144,7 @@ class Settings:
             provider_timeout_seconds=int(os.getenv("FIXFORGE_PROVIDER_TIMEOUT_SECONDS", "90")),
             inference_provider=os.getenv("FIXFORGE_INFERENCE_PROVIDER", "ollama"),
             ollama_model=os.getenv("FIXFORGE_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
+            ollama_endpoint=os.getenv("FIXFORGE_OLLAMA_ENDPOINT", DEFAULT_OLLAMA_ENDPOINT),
             ollama_timeout_seconds=int(os.getenv("FIXFORGE_OLLAMA_TIMEOUT_SECONDS", "300")),
             github_targets={key: GitHubTarget(**target) for key, target in targets.items()},
             github_publish_token=os.getenv("FIXFORGE_GITHUB_PUBLISH_TOKEN", ""),

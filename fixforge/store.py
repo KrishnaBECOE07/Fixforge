@@ -204,7 +204,7 @@ class Store:
                        (token, stamp, stamp + LEASE_SECONDS, attempt, run_id))
             self._event(db, run, "starting", "Worker claimed repair", f"Execution attempt {attempt}.",
                         status="running", job_attempt=attempt, retry_at=None, error=None, evidence=None,
-                        files=[], checks=[], provider_record=None, provider_timed_out=False)
+                        files=[], checks=[], provider_record=None, provider_timed_out=False, failure_kind=None)
             return token
 
     def heartbeat(self, run_id: str, token: str) -> bool:
@@ -234,15 +234,18 @@ class Store:
 
     def _requeue(self, db: sqlite3.Connection, row: sqlite3.Row, run: dict, reason: str, *, interrupted: bool) -> None:
         attempts = self._settle_attempts(run, "interrupted")
+        failure = {"at": now(), "execution": row["job_attempts"], "detail": reason,
+                   "classification": "infrastructure_failure" if interrupted else run.get("failure_kind")}
+        failures = [*run.get("job_failures", []), failure]
         if row["job_attempts"] >= MAX_JOB_ATTEMPTS:
             self._event(db, run, "interrupted" if interrupted else "failed", "Retry limit reached", reason,
-                        status="failed", error=reason, repair_attempts=attempts, retry_at=None)
+                        status="failed", error=reason, repair_attempts=attempts, retry_at=None, job_failures=failures)
             return
         available = time.time() + 2 ** max(0, row["job_attempts"] - 1)
         db.execute("UPDATE runs SET available_at=? WHERE id=?", (available, run["id"]))
         self._event(db, run, "queued", "Repair scheduled for retry", reason,
                     status="queued", retry_at=datetime.fromtimestamp(available, timezone.utc).isoformat(),
-                    repair_attempts=attempts)
+                    repair_attempts=attempts, job_failures=failures)
 
     def _mark_cancelled(self, db: sqlite3.Connection, run: dict) -> dict:
         return self._event(db, run, "cancelled", "Repair cancelled", "The run has stopped.",

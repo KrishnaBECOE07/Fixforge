@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .config import Settings
+from .config import DEFAULT_OLLAMA_ENDPOINT, Settings
 from .policy import validate_regression
 from .store import digest
 
@@ -68,6 +68,8 @@ def prepare_disclosure(settings: Settings, run: dict, files: dict[str, str],
         disclosure["repair_policy"] = {"version": 2, "candidate_attempt_limit": settings.repair_attempts,
                                        "patch_format": settings.patch_format,
                                        "feedback": "verification diagnostics and a fixed regression"}
+    if provider == "ollama" and settings.ollama_endpoint != DEFAULT_OLLAMA_ENDPOINT:
+        disclosure["ollama_endpoint"] = settings.ollama_endpoint
     return {**disclosure, "sha256": digest(disclosure)}
 
 

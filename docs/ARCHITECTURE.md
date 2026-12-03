@@ -79,6 +79,8 @@ For GitHub issue URLs, the reader checks the configured GitHub target for the se
 
 The original snapshot receives the proposed regression. The harness records production calls from failing tests and uses named symbols in the issue as a relevance check for generated regressions. An accepted regression is frozen for later attempts. The patched snapshot preserves existing tests, and a third copy restores the original production source after the patch passes to confirm the same failures return. Git HEAD, status and file hashes bind supported Python source to the run. The independent evaluation runs separately authored acceptance tests against the original and repaired snapshots.
 
+The benchmark CLI uses the same leased repair engine with controlled variations in the context, test author and candidate limit. It prepares model-free controls separately, keeps reference patches and independent tests outside the model's source snapshot, and scores candidates that reach review against the held-out suite. It records a fingerprint of the corpus and runner, pins the model digest and Docker image, and can resume an interrupted matrix using its SQLite jobs and atomic report.
+
 ## Evidence
 
 Each event is hashed over canonical JSON, sequence, timestamp, stage, title, detail and previous event hash. A manifest records the original source hash, patch hash, all test check/log hashes, an event-chain head, verification contracts, mode and limitations. A manifest hash covers the manifest itself excluding its hash field.

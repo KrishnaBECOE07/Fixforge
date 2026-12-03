@@ -1,6 +1,44 @@
-# Four-case repair evaluation
+# Repair benchmark
 
-This evaluation exercises FixForge against four functional defects in two small, project-owned Python repositories. It uses a live local model and independent `unittest` checks in Docker. The inventory and dispatch fixtures use only the standard library.
+The current benchmark has 30 project-owned Python defects, with six cases each for logic, edge cases, validation, API/function contracts, and regressions. Each fixture has passing public tests, a reproducing issue example, independent acceptance tests, and a known reference fix. The four historical cases remain in the corpus.
+
+## Run the comparison
+
+Install the project dependencies, start the Linux Docker engine with `python:3.11-slim` pre-pulled, and start [local Ollama](../../README.md#run-ollama-locally) with the selected model. These commands all run from the FixForge root.
+
+```text
+python -m examples.evaluation.run --validate-corpus
+python -m examples.evaluation.run --preflight-only
+python -m examples.evaluation.run --resume .fixforge/evaluation/trial-<id>
+```
+
+An invocation with no flags runs 450 trials, three seeded repetitions of each case in each default configuration. Use repeated `--case` and `--configuration` flags for a pilot, and `--repeats 1` for a smoke run. `--model` and `--endpoint` override `FIXFORGE_OLLAMA_MODEL` and `FIXFORGE_OLLAMA_ENDPOINT`. The endpoint accepts a configurable HTTP port on IPv4 or IPv6 loopback. Preflight checks the server, installed model, pinned Linux image, and model warm-up.
+
+```text
+python -m examples.evaluation.run --case shipment_count --case normalize_zone --configuration regression --configuration complete --repeats 1
+```
+
+The CLI prints the report directory. It saves results after each trial and pauses on infrastructure failures. Resume reuses finished trials and their SQLite jobs. A runner interrupted after inference can reuse the verified candidate and rerun the acceptance check. The report pins the plan, corpus, runner revision, model digest, and Docker image. Restore these to resume if they change. Model timeouts during generation are scored as inference failures, while unavailable infrastructure is logged and left eligible for a retry.
+
+## Configurations
+
+| Configuration | Model source context | Workbench regression | Candidate limit |
+|---|---|---|---|
+| `basic` | Lexical search | Private issue example | 1 |
+| `indexed` | AST and dependency ranking | Private issue example | 1 |
+| `regression` | AST and dependency ranking | Model-generated | 1 |
+| `feedback` | Lexical search | Model-generated | 3 with feedback |
+| `complete` | AST and dependency ranking | Model-generated | 3 with feedback |
+
+The private issue example is used by the workbench for production-only configurations. Its test source, the independent acceptance test, and the known reference fix stay outside the model's input. All configurations run the same workbench verification gates. The optional `--operator-test` configuration deliberately shares the issue example with the model. Format, source budget, output ceiling, and sampling temperature stay fixed within a comparison. The default temperature is 0.2, with a seed shared across configurations for each repetition.
+
+The paired comparison uses `regression` and `complete` on the same case and seed to isolate the effect of verification feedback. The report counts cases solved by only one of the paired configurations and calculates the difference in independent resolution rates. Use `--context-chars`, `--output-tokens`, `--temperature`, `--patch-format unified_diff`, or `--repair-attempts 2` to set the plan for a new experiment.
+
+The report includes eligible and pending trials, independent resolution rate, policy-valid patch rate, regression pass rate, mean candidate attempts for independently successful repairs, recorded repair time, and input/output token totals with usage coverage. A regression pass is a passing patched workbench suite. Independent resolution requires a review-ready patch that also passes the held-out acceptance suite. Repair time covers recorded worker execution. The artificial fixtures measure these specified behaviors and support comparisons on this corpus.
+
+## Historical four-case evaluation
+
+The original evaluation used four functional defects from two small standard-library repositories.
 
 | Case | Expected behavior |
 |---|---|
@@ -43,15 +81,6 @@ The same four cases ran again with `qwen3:4b`, exact text replacements, operator
 
 The scheduling pilot’s published billing repair is a separate workbench example and does not contribute to these four-case totals. [Scheduling pilot](../pilot/README.md#recorded-billing-repair)
 
-## Reproduce the evaluation
-
-Install the dependencies in `requirements.lock`, start the Linux Docker engine and pre-pull `python:3.11-slim`. Start [local Ollama](../../README.md#run-ollama-locally) with `qwen3:4b` available. From the FixForge root, run this in the project’s Python environment.
-
-```text
-python -m examples.evaluation.run
-```
-
-Use `--case next_departure` to run one case, or repeat `--case` to select several. Select a local model with `--model`, a pre-pulled image with `--image`, unified patches with `--patch-format unified_diff`, or a two-candidate limit with `--repair-attempts 2`. Each invocation saves per-case workbench evidence and a JSON report under `.fixforge/evaluation/` by default. The report records run IDs, source and acceptance-test hashes, the image ID, repair attempts and independent test outcomes. An infrastructure failure before a case can be attempted stops the evaluation. A model attempt that fails a gate remains in the reported denominator.
 
 Run `python -m examples.evaluation.run --operator-test` to measure the same cases with a short operator-supplied regression for each public issue example. The independent acceptance tests still run separately.
 
