@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .intelligence import read_sources, snapshot
 from .git_transport import git_environment
+from .python_project import repository_metadata
 from .store import digest, now
 
 
@@ -61,9 +62,13 @@ def source_revision(files: dict[str, str], state: dict) -> dict:
 
 def capture_source(root: Path, destination: Path | None = None) -> tuple[dict[str, str], dict]:
     before = git_state(root)
+    metadata = repository_metadata(root)
     files = read_sources(root) if destination is None else snapshot(root, destination)
-    if before != git_state(root) or digest(files) != digest(read_sources(root)):
+    if (before != git_state(root) or digest(files) != digest(read_sources(root))
+            or metadata != repository_metadata(root)):
         raise ValueError("Repository changed while taking the snapshot; start a new repair")
+    if metadata:
+        before["python_metadata_sha256"] = digest(metadata)
     return files, source_revision(files, before)
 
 
@@ -72,8 +77,11 @@ def assert_source_current(root: Path | None, expected: dict | None) -> None:
         raise ValueError("Source revision is missing or its repository is no longer registered")
     before = git_state(root)
     files = read_sources(root)
+    metadata = repository_metadata(root)
     if before != git_state(root):
         raise ValueError("Repository changed during the freshness check; start a new repair")
+    if metadata:
+        before["python_metadata_sha256"] = digest(metadata)
     actual = source_revision(files, before)
     if actual["identity_sha256"] != expected.get("identity_sha256"):
         raise ValueError("Repository changed since verification; approval is blocked. Start a new repair.")

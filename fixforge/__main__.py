@@ -6,7 +6,7 @@ import uvicorn
 from .config import Settings, load_env
 from .handoff import prepare_handoff
 from .providers import check_ollama_model
-from .publisher import publish_repair
+from .publisher import publication_lock, publish_repair
 from .sandbox import docker_available, resolve_docker_image
 from .store import Store
 
@@ -60,8 +60,13 @@ def main() -> None:
             raise SystemExit("Repair run not found") from None
         try:
             if args.command == "publish":
-                result = publish_repair(settings, run)
-                store.update(run["id"], publication=result)
+                with publication_lock(settings, run["id"]):
+                    try:
+                        result = publish_repair(settings, run)
+                    except (OSError, ValueError):
+                        store.record_publication(run["id"], None)
+                        raise
+                    store.record_publication(run["id"], result)
                 label = "Existing pull request" if result["reused"] else "Draft pull request"
                 print(f"{label}: {result['url']}")
             else:

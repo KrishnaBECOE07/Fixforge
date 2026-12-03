@@ -1,7 +1,7 @@
 import { useId, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Clock3, GitCompareArrows, GitPullRequest, ShieldCheck, Workflow } from 'lucide-react'
-import type { InferenceProvider, ModelOutcome, Run } from './types'
+import type { InferenceProvider, ModelOutcome, OperationalMetrics, Run } from './types'
 
 export type RunSource = 'all' | 'demo' | 'ai'
 
@@ -73,6 +73,27 @@ const failureLabels: Record<string, string> = {
   setup: 'Source or Docker setup', baseline: 'Baseline', proposal: 'Proposal', reproduction: 'Reproduction',
   verification: 'Verification', evidence: 'Evidence', interrupted: 'Interrupted', unknown: 'Unclassified',
   provider_timeout: 'Provider timeout', test_timeout: 'Test timeout',
+}
+
+export function Operations({metrics}: {metrics: OperationalMetrics}) {
+  const rate = (value: number | null) => value === null ? '—' : percent.format(value / 100)
+  const rows = [
+    ['Repair success', rate(metrics.repair_success_rate), `${metrics.verified} of ${metrics.completed} completed repairs verified`],
+    ['Repair duration', duration(metrics.mean_repair_ms), `p50 ${duration(metrics.p50_repair_ms)} · p95 ${duration(metrics.p95_repair_ms)}`],
+    ['Queue wait', duration(metrics.mean_queue_wait_ms), `${metrics.queued_runs_measured} measured runs`],
+    ['Model timeouts', rate(metrics.model_timeout_rate), `${metrics.model_timeouts} of ${metrics.model_requests} requests`],
+    ['Verification failures', rate(metrics.verification_failure_rate), `${metrics.verification_failures} of ${metrics.verification_checks} checks`],
+    ['Job retries', rate(metrics.retry_rate), `${metrics.retried_runs} of ${metrics.started_runs} started runs · ${metrics.candidate_retries} candidate retries`],
+    ['Docker time', duration(metrics.docker_execution_ms), `${metrics.docker_checks} isolated checks`],
+    ['Tokens', count.format(metrics.total_tokens), `${metrics.token_usage_samples} usage records`],
+    ['GitHub publication failures', count.format(metrics.github_publication_failures), `${metrics.github_publication_attempts} attempts`],
+  ]
+  return <section className="workspace-overview" aria-labelledby="operations-title">
+    <div className="section-heading"><div><h2 id="operations-title">Operational metrics</h2><p>Across the local workspace</p></div></div>
+    <dl className="panel repository-facts">{rows.map(([label, value, detail]) => <div key={label} className="setting-row">
+      <dt>{label}</dt><dd>{value}<small>{detail}</small></dd>
+    </div>)}</dl>
+  </section>
 }
 
 const modelKey = (provider: Run['provider'], model: string | null, author: ModelOutcome['regression_origin']) => JSON.stringify([provider, model, author])

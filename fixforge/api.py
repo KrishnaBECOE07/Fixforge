@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
-import threading
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -13,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 
@@ -20,13 +22,16 @@ from .config import ROOT, InferenceProvider, Settings
 from .disclosure import REVIEW_POLICY_VERSION, prepare_disclosure, require_review
 from .engine import Engine, review_markdown
 from .fixtures import FIXTURES
+from .github_app import GitHubApp, GitHubRateLimited, MAX_WEBHOOK_BYTES, WEBHOOK_PATH, signed_event
 from .intelligence import read_sources
-from .metrics import model_outcomes
+from .metrics import model_outcomes, operational_metrics
 from .providers import check_ollama_model, check_openai_model, read_github_issue
 from .provenance import assert_source_current, capture_source, git_state
-from .publisher import check_publication_access, preview_publication, publication_credentials_configured, publish_repair
+from .python_project import project_plan, repository_metadata
+from .publisher import (approval_target, check_publication_access, preview_publication,
+                        publication_credentials_configured, publication_lock, publish_repair)
 from .sandbox import docker_available, resolve_docker_image
-from .store import ACTIVE_STATUSES, QueueFull, Store, digest, verify_record
+from .store import ACTIVE_STATUSES, DuplicateDelivery, QueueFull, Store, digest, verify_record
 
 
 class IssueInput(BaseModel):
@@ -59,12 +64,16 @@ def check_result(status: str, detail: str, hint: str | None = None) -> dict:
     return {"status": status, "detail": detail, **({"hint": hint} if hint else {})}
 
 
-def require_test_layout(files: dict[str, str]) -> None:
-    if not any(path.startswith("tests/") and path.rsplit("/", 1)[-1].startswith("test_") for path in files):
-        raise ValueError("Add a unittest test file under tests/ named test_*.py.")
+def require_test_layout(files: dict[str, str], plan: dict) -> None:
+    if plan["framework"] == "pytest":
+        if plan["test_files"]:
+            return
+    elif any(path.startswith("tests/") and path.rsplit("/", 1)[-1].startswith("test_") for path in files):
+        return
+    raise ValueError("Add a discoverable pytest test or a unittest test under tests/ named test_*.py.")
 
 
-def repository_readiness(repository: Path | None) -> tuple[dict, int | None]:
+def repository_readiness(repository: Path | None, settings: Settings) -> tuple[dict, int | None]:
     if repository is None:
         return check_result("blocked", "Select a server-registered repository.",
                             "Register a checkout in FIXFORGE_REPOSITORIES and restart FixForge."), None
@@ -72,8 +81,10 @@ def repository_readiness(repository: Path | None) -> tuple[dict, int | None]:
     try:
         files = read_sources(repository)
         count = len(files)
-        require_test_layout(files)
-        return check_result("ready", "Python source and test files are readable. The baseline checks test compatibility."), count
+        plan = project_plan(repository, files, repository_metadata(repository), settings)
+        require_test_layout(files, plan)
+        return check_result("ready", f"Detected {plan['framework']} on Python {plan['python_minor']}. "
+                            "The isolated baseline checks compatibility."), count
     except (OSError, UnicodeError):
         return check_result("blocked", "Could not read the registered Python source as UTF-8."), count
     except ValueError as exc:
@@ -84,6 +95,7 @@ class ReviewInput(BaseModel):
     decision: Literal["approve", "reject"]
     patch_sha256: str = Field(min_length=64, max_length=64)
     note: str = Field(default="", max_length=2000)
+    publication_target_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class PublicationInput(BaseModel):
@@ -94,14 +106,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     store = Store(settings.data_dir)
     engine = Engine(settings, store)
-    publication_lock = threading.Lock()
+    github_app = GitHubApp(settings) if settings.github_app_id else None
+
+    async def process_webhooks(stop: asyncio.Event):
+        while not stop.is_set():
+            try:
+                if await asyncio.to_thread(store.process_github_delivery,
+                                           github_app.invalidate if github_app else lambda _: None):
+                    continue
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning("GitHub webhook queue temporarily unavailable")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=0.5)
+            except TimeoutError:
+                continue
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         engine.worker.start()
+        stop = asyncio.Event()
+        webhooks = asyncio.create_task(process_webhooks(stop)) if settings.github_webhook_secret else None
         try:
             yield
         finally:
+            if webhooks is not None:
+                stop.set()
+                await webhooks
             await asyncio.to_thread(engine.worker.stop)
 
     app = FastAPI(title="FixForge", version=__version__, lifespan=lifespan)
@@ -121,7 +151,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if request.headers.get("content-type", "").split(";")[0] != "application/json":
                 return JSONResponse({"detail": "Use application/json"}, status_code=415)
             try:
-                if int(request.headers.get("content-length", "0")) > 40_000:
+                limit = MAX_WEBHOOK_BYTES if request.url.path == WEBHOOK_PATH else 40_000
+                if int(request.headers.get("content-length", "0")) > limit:
                     return JSONResponse({"detail": "Request too large"}, status_code=413)
             except ValueError:
                 return JSONResponse({"detail": "Invalid content length"}, status_code=400)
@@ -148,7 +179,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if target is None:
                 raise HTTPException(422, "Map this checkout in FIXFORGE_GITHUB_TARGETS to import a GitHub issue, or enter the issue details manually.")
             try:
-                values.update(read_github_issue(data.issue_url.strip(), settings.github_token,
+                token = github_app.token(target, "issues") if github_app else settings.github_token
+                values.update(read_github_issue(data.issue_url.strip(), token,
                                                 expected_repo=target.repo))
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
@@ -164,7 +196,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             files, revision = capture_source(repository)
             if require_tests:
-                require_test_layout(files)
+                require_test_layout(files, project_plan(repository, files, repository_metadata(repository), settings))
             index, receipt = engine.analyze_source(repository, files, values["title"] + " " + values["body"], revision)
             return {**prepare_disclosure(settings, {**values, "provider": provider}, files, index, revision),
                     "index_receipt": receipt}
@@ -176,6 +208,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     def health():
         return {"status": "ok", "version": __version__}
+
+    @app.post(WEBHOOK_PATH, status_code=202)
+    async def github_webhook(request: Request):
+        if not settings.github_webhook_secret:
+            raise HTTPException(404, "GitHub webhooks are disabled")
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(chunk) > MAX_WEBHOOK_BYTES - len(raw):
+                raise HTTPException(413, "GitHub webhook is too large")
+            raw.extend(chunk)
+        try:
+            delivery = signed_event(settings, request.headers, bytes(raw))
+            await run_in_threadpool(store.enqueue_github_delivery, delivery)
+        except PermissionError as exc:
+            raise HTTPException(401, str(exc)) from None
+        except DuplicateDelivery as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (QueueFull, sqlite3.Error):
+            raise HTTPException(503, "GitHub webhook queue is temporarily unavailable") from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"accepted": True, "delivery_id": delivery["delivery_id"]}
+
+    @app.get("/api/github/deliveries")
+    def github_deliveries():
+        return JSONResponse(store.github_deliveries(), headers={"Cache-Control": "no-store"})
 
     def provider_configs() -> dict:
         try:
@@ -196,7 +254,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "ai_configured": providers[provider]["configured"], "providers": providers,
                 "repositories": list((settings.repositories or {}).keys()),
                 "github_issue_repositories": {key: target.repo for key, target in (settings.github_targets or {}).items()},
-                "demo_available": True, "github_configured": bool(settings.github_token),
+                "demo_available": True, "github_configured": bool(github_app or settings.github_token),
+                "github_app_install_url": (f"https://github.com/apps/{settings.github_app_slug}/installations/new"
+                                           if github_app else None),
                 "github_publish_configured": publication_credentials_configured(settings),
                 "limits": {"context_chars": limits["context_chars"],
                            "context_tokens": limits["context_tokens"],
@@ -205,7 +265,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                            "attempts": settings.repair_attempts,
                            "concurrent_jobs": settings.max_concurrent_jobs,
                            "queue_capacity": settings.queue_capacity},
-                "edition": "local-first", "scope": "Python · standard library · unittest"}
+                "edition": "local-first", "scope": "Python · pytest and unittest"}
 
     def check_model(provider: InferenceProvider) -> None:
         if provider == "ollama":
@@ -227,15 +287,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                   else "OpenAI model is accessible and a workspace budget is configured.")
         return check_result("ready", detail)
 
-    def docker_readiness() -> dict:
+    def docker_readiness(repository: Path | None = None) -> dict:
         if not docker_available():
             return {"docker": check_result("blocked", "Start the Linux Docker engine before running repository code.",
                                           "Open Docker Desktop and use its Linux containers engine."),
                     "image": check_result("skipped", "Start Linux Docker to check the configured image.")}
         try:
-            resolve_docker_image(settings.image)
-            image = check_result("ready", f"{settings.image} is available locally.")
-        except ValueError as exc:
+            reference = settings.image if repository is None else project_plan(
+                repository, read_sources(repository), repository_metadata(repository), settings)["image"]
+            resolve_docker_image(reference)
+            image = check_result("ready", f"{reference} is available locally.")
+        except (OSError, ValueError) as exc:
             image = check_result("blocked", str(exc), "Pull the configured image from the Docker engine before trying again.")
         return {"docker": check_result("ready", "Linux Docker engine is running."), "image": image}
 
@@ -243,7 +305,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def repositories():
         rows = []
         for repository_id, path in (settings.repositories or {}).items():
-            readiness, count = repository_readiness(path)
+            readiness, count = repository_readiness(path, settings)
             source = None
             if path.is_dir():
                 try:
@@ -258,22 +320,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/repair-preflight")
     def repair_preflight(data: PreflightInput):
-        repository, _ = repository_readiness((settings.repositories or {}).get(data.repository_id))
-        checks = {"repository": repository, "model": model_readiness(data.provider), **docker_readiness()}
+        path = (settings.repositories or {}).get(data.repository_id)
+        repository, _ = repository_readiness(path, settings)
+        checks = {"repository": repository, "model": model_readiness(data.provider), **docker_readiness(path)}
         return JSONResponse({"checks": checks}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/system-diagnostics")
     def system_diagnostics(data: RepositoryInput):
-        repository, _ = repository_readiness((settings.repositories or {}).get(data.repository_id))
+        path = (settings.repositories or {}).get(data.repository_id)
+        repository, _ = repository_readiness(path, settings)
         publishing = check_result("skipped", "Select a registered repository to check its GitHub target.")
         if data.repository_id in (settings.repositories or {}):
             try:
-                check_publication_access(settings, data.repository_id)
+                if github_app:
+                    check_publication_access(settings, data.repository_id, github_app)
+                else:
+                    check_publication_access(settings, data.repository_id)
                 publishing = check_result("ready", "The configured GitHub base branch is readable. Write access is checked at publication.")
             except ValueError as exc:
                 publishing = check_result("blocked", str(exc))
         checks = {"engine": check_result("ready", "The local engine responded."), "repository": repository,
-                  **docker_readiness(), "openai": model_readiness("openai"), "ollama": model_readiness("ollama"),
+                  **docker_readiness(path), "openai": model_readiness("openai"), "ollama": model_readiness("ollama"),
                   "publishing": publishing}
         return JSONResponse({"checks": checks}, headers={"Cache-Control": "no-store"})
 
@@ -295,7 +362,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/runs/{run_id}")
     def run_detail(run_id: str):
         run = get_run(run_id)
-        return {**run, "integrity_valid": verify_record(run)}
+        target = approval_target(settings, run) if run.get("evidence") and run["status"] == "review" else None
+        return {**run, "integrity_valid": verify_record(run),
+                "review_publication_target": {**target, "sha256": digest(target)} if target else None}
 
     @app.post("/api/runs", status_code=202)
     def create_run(data: RunInput, request: Request):
@@ -328,7 +397,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             disclosure = preview_source(repository, values, data.provider, require_tests=True)
             try:
                 require_review(data.source_review_sha256, disclosure)
-                resolve_docker_image(settings.image)
+                plan = project_plan(repository, read_sources(repository), repository_metadata(repository), settings)
+                resolve_docker_image(plan["image"])
                 check_model(data.provider)
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
@@ -354,10 +424,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/runs/{run_id}/review")
     def review(run_id: str, data: ReviewInput):
+        def reviewed_target(run: dict) -> dict | None:
+            target = approval_target(settings, run)
+            if data.publication_target_sha256 is not None and data.publication_target_sha256 != digest(target):
+                raise ValueError("The GitHub destination changed. Reopen the repair and review the current destination.")
+            return target
+
         try:
             return store.decide(run_id, data.decision, data.patch_sha256, data.note,
                                 source_check=lambda run: assert_source_current(
-                                    (settings.repositories or {}).get(run.get("repository_id")), run.get("source_revision")))
+                                    (settings.repositories or {}).get(run.get("repository_id")), run.get("source_revision")),
+                                publication_target=reviewed_target)
         except KeyError:
             raise HTTPException(404, "Run not found") from None
         except ValueError as exc:
@@ -373,21 +450,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/runs/{run_id}/publication")
     def publication(run_id: str, data: PublicationInput):
-        run = get_run(run_id)
-        if not publication_lock.acquire(blocking=False):
-            raise HTTPException(409, "A GitHub publication is in progress. Try again when it finishes.")
+        get_run(run_id)
         try:
-            if data.sha256 != preview_publication(settings, run)["sha256"]:
-                raise HTTPException(409, "The publication details changed. Review them again before publishing.")
-            result = publish_repair(settings, run)
-            store.update(run_id, publication=result)
-            return result
+            with publication_lock(settings, run_id):
+                run = get_run(run_id)
+                if data.sha256 != preview_publication(settings, run)["sha256"]:
+                    raise HTTPException(409, "The publication details changed. Review them again before publishing.")
+                try:
+                    result = publish_repair(settings, run, github_app) if github_app else publish_repair(settings, run)
+                except (OSError, ValueError):
+                    store.record_publication(run_id, None)
+                    raise
+                store.record_publication(run_id, result)
+                return result
+        except GitHubRateLimited as exc:
+            raise HTTPException(429, str(exc), headers={"Retry-After": str(exc.retry_after)}) from None
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
         except OSError:
             raise HTTPException(409, "Could not prepare the approved Git handoff. Check the local checkout and retry.") from None
-        finally:
-            publication_lock.release()
 
     @app.get("/api/runs/{run_id}/export/{kind}")
     def export(run_id: str, kind: Literal["patch", "evidence", "review"]):
@@ -417,7 +498,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     mean_duration_ms=round(sum(r.get("duration_ms") or 0 for r in done) / len(done)) if done else None,
                     demo_runs=sum(r["provider"] == "demo" for r in runs),
                     ai_runs=sum(r["provider"] != "demo" for r in runs),
-                    model_outcomes=model_outcomes(runs))
+                    model_outcomes=model_outcomes(runs), operational=operational_metrics(runs))
 
     dist = ROOT / "web" / "dist"
     if dist.is_dir():

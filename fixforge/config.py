@@ -58,7 +58,7 @@ class Settings:
     api_key: str = ""
     model: str = "gpt-4.1"
     image: str = "python:3.11-slim"
-    github_token: str = ""
+    github_token: str = field(default="", repr=False)
     repositories: dict[str, Path] | None = None
     max_context_chars: int = 90_000
     max_context_tokens: int = 24_000
@@ -80,8 +80,25 @@ class Settings:
     openai_budget_microusd: int = 0
     openai_input_microusd_per_million: int = 0
     openai_output_microusd_per_million: int = 0
+    python_images: dict[str, str] = field(default_factory=dict)
+    wheelhouse: Path | None = None
+    test_coverage: bool = False
+    github_app_id: str = ""
+    github_app_slug: str = ""
+    github_app_key: Path | None = field(default=None, repr=False)
+    github_webhook_secret: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.python_images, dict) or any(
+            not re.fullmatch(r"3\.(?:1[1-9]|[2-9][0-9])", minor)
+            or not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:@_-]{0,254}", image)
+            for minor, image in self.python_images.items()
+        ):
+            raise ValueError("FIXFORGE_PYTHON_IMAGES must map Python minors to local Docker image references")
+        if self.github_app_id or self.github_app_key or self.github_app_slug:
+            if (not re.fullmatch(r"[1-9][0-9]{0,19}", self.github_app_id) or self.github_app_key is None
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,99}", self.github_app_slug)):
+                raise ValueError("Configure the GitHub App ID, slug, and local private key file together")
         object.__setattr__(self, "ollama_endpoint", ollama_endpoint(self.ollama_endpoint))
         if type(self.ollama_temperature) not in {float, int} or not 0 <= self.ollama_temperature <= 1:
             raise ValueError("Ollama temperature must be between 0 and 1")
@@ -162,4 +179,11 @@ class Settings:
             openai_budget_microusd=int(os.getenv("FIXFORGE_OPENAI_BUDGET_MICROUSD", "0")),
             openai_input_microusd_per_million=int(os.getenv("FIXFORGE_OPENAI_INPUT_MICROUSD_PER_MILLION", "0")),
             openai_output_microusd_per_million=int(os.getenv("FIXFORGE_OPENAI_OUTPUT_MICROUSD_PER_MILLION", "0")),
+            python_images=json.loads(os.getenv("FIXFORGE_PYTHON_IMAGES", "{}")),
+            wheelhouse=Path(path).absolute() if (path := os.getenv("FIXFORGE_WHEELHOUSE")) else None,
+            test_coverage=os.getenv("FIXFORGE_TEST_COVERAGE", "0") == "1",
+            github_app_id=os.getenv("FIXFORGE_GITHUB_APP_ID", ""),
+            github_app_slug=os.getenv("FIXFORGE_GITHUB_APP_SLUG", ""),
+            github_app_key=Path(path).absolute() if (path := os.getenv("FIXFORGE_GITHUB_APP_KEY_FILE")) else None,
+            github_webhook_secret=os.getenv("FIXFORGE_GITHUB_WEBHOOK_SECRET", ""),
         )

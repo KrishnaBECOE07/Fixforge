@@ -22,7 +22,10 @@ export function publicationBlock(run: Run, config: Config | null): PublicationBl
     return {label: 'Setup required', detail: 'Map this checkout in FIXFORGE_GITHUB_TARGETS and restart FixForge.'}
   }
   if (!config.github_publish_configured) {
-    return {label: 'Setup required', detail: 'Set a repository-scoped FIXFORGE_GITHUB_PUBLISH_TOKEN locally and restart FixForge.'}
+    return {label: 'Setup required', detail: 'Configure the GitHub App for this repository and restart FixForge.'}
+  }
+  if (!run.decision?.publication_target) {
+    return {label: 'Destination approval required', detail: 'Verify and approve a new repair for this GitHub destination.'}
   }
   return null
 }

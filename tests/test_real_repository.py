@@ -318,7 +318,17 @@ def test_workbench_publication_requires_approval_and_exact_destination(pilot, mo
     with TestClient(create_app(configured)) as workbench:
         assert workbench.get(f"{path}/publication-preview").status_code == 409
         assert workbench.post(f"{path}/publication", json={"sha256": "0" * 64}).status_code == 409
-        approved = approve(client, run)
+        target_review = workbench.get(path).json()["review_publication_target"]
+        assert target_review["repo"] == target.repo
+        wrong_target = workbench.post(f"{path}/review", json={"decision": "approve",
+                                      "patch_sha256": run["evidence"]["patch_sha256"],
+                                      "publication_target_sha256": "0" * 64})
+        assert wrong_target.status_code == 409
+        approval = workbench.post(f"{path}/review", json={"decision": "approve",
+                                 "patch_sha256": run["evidence"]["patch_sha256"],
+                                 "publication_target_sha256": target_review["sha256"]})
+        assert approval.status_code == 200
+        approved = approval.json()
         response = workbench.get(f"{path}/publication-preview")
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert "test-publisher-token" not in response.text
@@ -331,7 +341,7 @@ def test_workbench_publication_requires_approval_and_exact_destination(pilot, mo
         confirmation = {"sha256": preview["sha256"]}
         targets["pilot"] = GitHubTarget(target.repo, "release")
         changed = workbench.post(f"{path}/publication", json=confirmation)
-        assert changed.status_code == 409 and "details changed" in changed.json()["detail"]
+        assert changed.status_code == 409 and "destination was not approved" in changed.json()["detail"]
         targets["pilot"] = target
         assert workbench.post(f"{path}/publication", json={}).status_code == 422
         assert workbench.post(f"{path}/publication", json=confirmation,

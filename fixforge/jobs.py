@@ -5,6 +5,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
@@ -13,7 +14,7 @@ from .config import Settings
 from .sandbox import cleanup_interrupted_tests
 from .store import LEASE_SECONDS, JobStopped, Store, lease_context
 from .intelligence import safe_path
-from .workspace import ATTEMPT_DIRECTORY, LIVE_WORKSPACES, discard_workspace
+from .workspace import ATTEMPT_DIRECTORY, LIVE_WORKSPACES, discard_workspace, orphan_expired
 
 log = logging.getLogger(__name__)
 
@@ -57,10 +58,12 @@ class Worker:
         self.lock_dir.mkdir(exist_ok=True)
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._next_sweep = 0.0
+        self._sweep_lock = threading.Lock()
 
     def start(self) -> None:
         self._stop.clear()
-        self._clean_finished_workspaces()
+        self._sweep_workspaces()
         self._threads = [threading.Thread(target=self._loop, name=f"fixforge-worker-{i}")
                          for i in range(self.settings.max_concurrent_jobs)]
         for thread in self._threads:
@@ -75,11 +78,22 @@ class Worker:
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
+                self._sweep_workspaces()
                 if self.work_once():
                     continue
             except (sqlite3.Error, OSError):
                 log.exception("FixForge worker could not access the queue")
             self._stop.wait(0.25)
+
+    def _sweep_workspaces(self) -> None:
+        if time.monotonic() < self._next_sweep or not self._sweep_lock.acquire(blocking=False):
+            return
+        try:
+            if time.monotonic() >= self._next_sweep:
+                self._next_sweep = time.monotonic() + 60
+                self._clean_finished_workspaces()
+        finally:
+            self._sweep_lock.release()
 
     def _clean_finished_workspaces(self) -> None:
         try:
@@ -92,12 +106,14 @@ class Worker:
                 with execution_lock(self.lock_dir / run_id) as acquired:
                     if acquired:
                         try:
-                            state = self.store.get(run_id)["status"]
+                            run = self.store.get(run_id)
                         except KeyError:
+                            if orphan_expired(path):
+                                self._discard(run_id, int(attempt))
                             continue
-                        if state not in {"running", "cancelling"}:
+                        if run["status"] not in {"running", "cancelling"} or run.get("job_attempt") != int(attempt):
                             self._discard(run_id, int(attempt))
-        except (OSError, ValueError):
+        except (sqlite3.Error, OSError, ValueError):
             log.warning("Could not clean a finished FixForge workspace")
 
     def _discard(self, run_id: str, attempt: int) -> None:

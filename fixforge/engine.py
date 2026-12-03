@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sqlite3
@@ -19,10 +20,11 @@ from .providers import (OllamaModelUnavailable, OllamaUnavailable, ProviderRespo
                         TransientProviderError, propose)
 from .proposals import parse_proposal
 from .provenance import assert_source_current, capture_source, source_revision
-from .sandbox import SandboxUnavailable, harness_fingerprint, resolve_docker_image, run_tests, test_control
+from .python_project import prepare_wheels, project_plan, repository_metadata
+from .sandbox import SandboxUnavailable, harness_fingerprint, resolve_docker_image, run_tests, test_control, test_inputs
 from .store import JobStopped, Store, digest, issue_payload, now
 from .verification import assess_baseline, assess_patch, assess_replay, assess_reproduction
-from .workspace import discard_workspace, workspace_path
+from .workspace import discard_candidate, discard_workspace, workspace_path
 
 
 FEEDBACK_EXCEPTIONS = {"AssertionError", "AttributeError", "IndexError", "KeyError", "NameError",
@@ -168,13 +170,31 @@ class Engine:
                 raise ValueError("The source review policy changed. Review the current context before starting.")
             require_review(run.get("source_review_sha256"), disclosure)
         harness_sha = harness_fingerprint()
+        inputs = None
+        plan = None
         if demo:
             execution = {"runner": "local Python", "python_version": sys.version.split()[0]}
             image_id = None
         else:
-            image_id, architecture = resolve_docker_image(self.settings.image)
+            metadata = repository_metadata(repository)
+            if (digest(metadata) if metadata else None) != revision.get("python_metadata_sha256"):
+                raise ValueError("Python test configuration changed while taking the snapshot.")
+            plan = project_plan(repository, files, metadata, self.settings)
+            image_id, architecture = resolve_docker_image(plan["image"])
             execution = {"runner": "Docker", "image_id": image_id,
-                         "image_reference": self.settings.image, "architecture": architecture}
+                         "image_reference": plan["image"], "architecture": architecture}
+            inputs = root / "inputs"
+            inputs.mkdir()
+            pinned = prepare_wheels(plan, self.settings.wheelhouse, inputs / "w")
+            if pinned:
+                (inputs / "requirements.lock").write_text("\n".join(pinned) + "\n", encoding="utf-8")
+            workload_plan = {name: plan[name] for name in ("framework", "python_minor", "requested", "requires_python",
+                                                           "testpaths", "pythonpath", "python_files", "test_files", "coverage")}
+            (inputs / "plan.json").write_text(json.dumps(workload_plan), encoding="utf-8")
+            execution.update(framework=plan["framework"], python_minor=plan["python_minor"],
+                             coverage=plan["coverage"], dependency_input=plan["dependency_file"],
+                             dependency_lock_sha256=digest(pinned) if pinned else None,
+                             test_plan_sha256=digest(workload_plan))
         execution["harness_sha256"] = harness_sha
         test_number = 0
 
@@ -186,6 +206,7 @@ class Engine:
             test_number += 1
             scope = test_control.set((f"fixforge-{run_id}-{job_attempt}-{test_number}",
                                       lambda: self.store.checkpoint(run_id)))
+            input_scope = test_inputs.set(inputs)
             try:
                 check = run_tests(workspace, demo, image_id or "", label)
             except OSError:
@@ -193,23 +214,31 @@ class Engine:
                     raise SandboxUnavailable("Could not start a Docker test workload.") from None
                 raise
             finally:
+                test_inputs.reset(input_scope)
                 test_control.reset(scope)
             self.store.checkpoint(run_id)
             if harness_fingerprint() != harness_sha:
                 raise ValueError("Test harness changed during verification. Start a new repair.")
             if not demo and check["exit_code"] == 125 and check.get("report") is None:
                 raise SandboxUnavailable("Docker could not start the test container.")
+            check["sequence"] = test_number
+            check["job_attempt"] = job_attempt
+            if not demo:
+                self.store.record_docker_check(run_id, check["duration_ms"])
             return check
 
         source_sha = digest(files)
+        framework = plan["framework"] if plan else "unittest"
         self.store.event(run_id, "baseline", "Checking the starting point",
-                         f"Indexed {len(files)} files. Running the existing unittest suite before making changes.",
+                         f"Indexed {len(files)} files. Running the existing {framework} suite before making changes.",
                          index=index, index_receipt=index_receipt, source_sha256=source_sha,
                          source_revision=revision, execution_record=execution)
         baseline = execute_check(original, "Existing suite · original code")
         baseline["assessment"] = assess_baseline(baseline)
         if baseline.get("sandbox_profile"):
             execution["sandbox_profile"] = baseline["sandbox_profile"]
+        if (baseline.get("report") or {}).get("python_version"):
+            execution["python_version"] = baseline["report"]["python_version"]
         self.store.update(run_id, checks=[baseline], execution_record=execution)
         if not baseline["assessment"]["accepted"]:
             raise ValueError(baseline["assessment"]["reason"])
@@ -220,7 +249,8 @@ class Engine:
         targets = {(row["path"], symbol["qualified_name"]) for row in index if not is_test_path(row["path"])
                    for symbol in row["symbols"] if named & {symbol["name"].lower(), symbol["qualified_name"].lower()}}
         proposal, changes, checks, attempts = self._repair(
-            run, files, original, root, disclosure, baseline, targets, execute_check)
+            run, files, original, root, disclosure, baseline, targets, execute_check,
+            frozenset(plan["test_files"]) if plan else frozenset())
         if not demo:
             self._check_source(repository, revision)
         provider = self.store.get(run_id)["provider_record"]
@@ -253,7 +283,7 @@ class Engine:
                          status="review", evidence=evidence,
                          duration_ms=run.get("prior_execution_ms", 0) + round((time.monotonic() - started) * 1000))
 
-    def _repair(self, run, files, original, root, disclosure, baseline, targets, execute_check):
+    def _repair(self, run, files, original, root, disclosure, baseline, targets, execute_check, protected_tests):
         run_id, demo = run["id"], run["provider"] == "demo"
         supplied = run.get("supplied_regression")
         locked = run.get("locked_regression")
@@ -271,6 +301,8 @@ class Engine:
             stage = "plan"
             checks = [baseline]
             changes = []
+            candidate_name = "patched" if number == 1 else f"patch-{number}"
+            replay_name = "rollback" if number == 1 else f"replay-{number}"
             attempt = dict(number=len(attempts) + 1, job_attempt=run["job_attempt"],
                            started_at=now(), verification="in_progress", provider=None, patch_sha256=None)
             attempts.append(attempt)
@@ -321,7 +353,7 @@ class Engine:
                 attempt.update(rationale=proposal["rationale"], plan=proposal["plan"])
                 stage = "patch"
                 edits = proposal["edits"] if demo else expand_reviewed_edits(proposal["edits"], files, disclosure)
-                production = validate_production_edits(original, files, edits)
+                production = validate_production_edits(original, files, edits, protected_tests=protected_tests)
                 attempt["production_patch_sha256"] = digest(production)
                 stage = "reproduce"
                 if regression is not None and proposal["regression"] != regression:
@@ -366,7 +398,7 @@ class Engine:
                                 call["path"] in edited for call in row.get("production_calls", [])
                             ):
                                 raise ValueError("The patch does not touch production code exercised by the failing regression.")
-                patched = root / ("patched" if number == 1 else f"patch-{number}")
+                patched = root / candidate_name
                 shutil.copytree(original, patched)
                 for change in changes:
                     safe_path(patched, change["path"]).write_text(change["after"], encoding="utf-8")
@@ -385,7 +417,7 @@ class Engine:
                 stage = "replay"
                 self.store.event(run_id, "verify", "Replaying the counterfactual",
                                  "Restoring original production code and requiring the same regression failure.")
-                rollback = root / ("rollback" if number == 1 else f"replay-{number}")
+                rollback = root / replay_name
                 shutil.copytree(patched, rollback)
                 for change in changes:
                     if change["kind"] == "modified":
@@ -424,6 +456,9 @@ class Engine:
                 attempt["correction_feedback"] = feedback
                 finish("failed", reason)
                 continue
+            finally:
+                discard_candidate(root, candidate_name)
+                discard_candidate(root, replay_name)
 
             finish("passed")
             return proposal, changes, checks, attempts

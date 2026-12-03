@@ -55,7 +55,7 @@ function RepositoryCard({repository, runs, provider, onNewRepair}: {
   return <article className="panel repository-card">
     <header className="repository-card-heading">
       <span className="issue-icon"><Layers3 size={19} /></span>
-      <div><h3>{repository.id}</h3><p>Python · unittest · Docker</p></div>
+      <div><h3>{repository.id}</h3><p>Python · Docker</p></div>
       <span className="status">Registered</span>
     </header>
     <dl className="repository-facts">
@@ -187,7 +187,9 @@ export function WorkspaceSettings({config, connected}: {config: Config | null; c
         <Setting label="Default model">{config?.model ?? '—'}</Setting>
         <Setting label="AI output ceiling">{config?.limits ? `${config.limits.output_tokens.toLocaleString()} tokens` : '—'}</Setting>
         <Setting label="Provider request timeout">{config?.limits ? `${config.limits.provider_timeout_seconds} seconds` : '—'}</Setting>
-        <Setting label="GitHub issue access">{config?.github_configured ? 'Token configured' : 'Public issues only'}</Setting>
+        <Setting label="GitHub issue access">{config?.github_app_install_url
+          ? <a href={config.github_app_install_url} target="_blank" rel="noreferrer">Install GitHub App</a>
+          : config?.github_configured ? 'Token configured' : 'Public issues only'}</Setting>
         <Setting label="Registered repositories">{config?.repositories.length ?? '—'}</Setting>
       </dl></section>
       <section className="panel"><div className="panel-heading"><h2>Repair policy</h2><ShieldCheck size={18} /></div>

@@ -75,7 +75,7 @@ The app persists run history, test logs, source receipts and patch snapshots in 
 
 ## Try a real repository
 
-v0.2 supports **small Python repositories using standard-library dependencies and `unittest`**, with 1–200 discovered tests under `tests/test_*.py` (including the generated regression). Use `tests/__init__.py` for portable discovery and package subdirectories. Only Python files are copied; configuration, assets, data and installed dependencies are not copied. Limit: 200 files, 2 MB in total, 64 KB per file.
+FixForge supports small Python repositories using **pytest** or **unittest**. The worker copies up to 200 regular Python files, with a 2 MB total and 64 KB per file. Verification requires 1–200 named tests, including the repair regression. For unittest, place tests under `tests/test_*.py` and use `tests/__init__.py` for portable package discovery.
 
 1. Copy `.env.example` to `.env` if you haven't already created it.
 2. Use [local Ollama](#run-ollama-locally) for inference. To enable OpenAI, configure `OPENAI_API_KEY`, `FIXFORGE_MODEL` and the workspace budget and model rates in [.env.example](.env.example).
@@ -95,6 +95,14 @@ FIXFORGE_REPOSITORIES={"my-api":"C:/dev/my-api"}
 ```
 
 The preview works without a running model or Docker. It shows the issue text, optional regression and up to 20 ranked Python files. The test shares the source budget with the selected files. FixForge blocks common credential patterns and checks supplied tests against its Python test policy. All repairs go through the same four verification gates. The inference receipt records the model, reviewed digest, file paths and token counts when the provider reports them.
+
+### Configure pytest, pinned dependencies, and coverage
+
+- FixForge recognizes `pytest.ini`, pytest settings in `pyproject.toml`, and common pytest test layouts. It uses `testpaths`, `python_files`, and repository-relative `pythonpath`. It disables third-party plugin autoload and uses fixed runner options. The generated or supplied regression uses a unittest module that both runners can collect.
+- Set `.python-version` to select a minor or exact patch version, or use `project.requires-python`. Map additional minors with `FIXFORGE_PYTHON_IMAGES={"3.12":"python:3.12-slim"}` and pre-pull each image. Verification checks the actual interpreter inside the image. Use a local FixForge interpreter that understands the repository's syntax so it can index and validate patches.
+- Put exact `name==version` pins for the full target-platform dependency set in `requirements.lock` or `requirements.txt`. Add test-specific pins in `requirements-test.txt` if needed. Export Poetry, uv, Pipenv, PDM, or PEP 751 locks to the flat `requirements.lock` format. Include SHA-256 hashes for packages when available. Repository metadata is fingerprinted and library requests must match operator-approved wheels.
+- Set `FIXFORGE_WHEELHOUSE` to a private directory of approved wheels for the selected Linux image and architecture. Pin pytest, coverage, and their transitive dependencies in the directory’s `tools.lock` unless supplied in project pins. [CI's example test tool pins](tests/python-tools.lock) cover pytest and coverage on Linux Python 3.12. FixForge stages only matching wheels and installs with hashes inside the network-disabled test workload. Requirements support plain exact pins and SHA-256 hashes. Index URLs, editable installs, source builds, environment markers and repository build hooks are outside this execution path. [pip secure installs](https://pip.pypa.io/en/stable/topics/secure-installs/)
+- Set `FIXFORGE_TEST_COVERAGE=1` to include per-file statement coverage for measured Python source in the test results and evidence export. Bring the approved coverage wheel into the wheelhouse first.
 
 ### Run Ollama locally
 
@@ -169,14 +177,16 @@ Git imports the branch while keeping the current checkout in place. See the [Git
 ## Publish a GitHub draft
 
 1. Choose the GitHub repository and base branch for a registered checkout. The branch must point to the exact Git commit FixForge verifies. Start a fresh repair if it has moved.
-2. Create a fine-grained token scoped to that repository with **Contents** and **Pull requests** read/write. Put the token in your local `.env`. GitHub also supports an installation token with the same repository permissions. [Manage GitHub tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+2. Register a GitHub App with **Issues** read and **Contents** and **Pull requests** read/write. Set its ID, slug, and private key path in the local environment. Keep the key outside source control and registered checkouts. Use **Install GitHub App** in Settings and grant access to the selected repository. FixForge scopes each installation token to one repository and the access needed for the operation, and refreshes it before expiration. [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
 
    ```dotenv
    FIXFORGE_GITHUB_TARGETS={"my-api":{"repo":"owner/my-api","base":"main"}}
-   FIXFORGE_GITHUB_PUBLISH_TOKEN=
+   FIXFORGE_GITHUB_APP_ID=123456
+   FIXFORGE_GITHUB_APP_SLUG=my-fixforge-app
+   FIXFORGE_GITHUB_APP_KEY_FILE=C:/path/to/private/github-app.pem
    ```
 
-3. Restart the workbench after changing `.env`. On an approved Git repair, select **Review GitHub destination**, confirm the repository, base, and patch, then select **Publish draft PR**. The workbench shows the pull request link after GitHub confirms it.
+3. Restart the workbench after changing `.env`. Approve the verified patch with its destination, then select **Review GitHub destination** and **Publish draft PR**. Each approval binds the repository, base branch, source commit, patch hash, and evidence hash. An older approval without a destination requires a fresh repair and approval before publishing.
 
    To publish from the CLI, run:
 
@@ -185,6 +195,10 @@ Git imports the branch while keeping the current checkout in place. See the [Git
    ```
 
 FixForge creates an isolated repair branch and opens a draft PR with the verified base, prepared commit, patch digest and evidence digest. The local evidence archive stays on disk. Repeating publication reuses the matching PR. If the branch was pushed before GitHub confirmed the draft, publication can resume with the same commit. GitHub accepts a branch name for the base, so FixForge checks the base SHA in the returned draft as well. If the base moves during creation, FixForge reports the draft URL and the mismatch for review. [GitHub pull request API](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
+
+To receive events, set the same high-entropy secret in the App’s webhook settings and `FIXFORGE_GITHUB_WEBHOOK_SECRET`. Configure an HTTPS relay for the webhook path only. Forward the original JSON body and signature headers to `POST http://127.0.0.1:8000/api/github/webhook` with a local Host header. FixForge checks the signature before parsing, rejects duplicate delivery IDs and replays, and stores limited metadata in its SQLite inbox. The local `GET /api/github/deliveries` endpoint shows receipt and processing times. Installation events invalidate cached tokens. Issue, push and PR events create inbox receipts. Repairs and publication require explicit operator actions. [GitHub webhook signature validation](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
+
+Legacy `GITHUB_TOKEN` and `FIXFORGE_GITHUB_PUBLISH_TOKEN` settings are available for deployments without a configured App.
 
 ## Development
 
@@ -203,11 +217,11 @@ cd web
 npm run build
 ```
 
-Tests execute the real fail-before/pass-after workflow and negative verification paths, API review and exports, integrity checks, path restrictions, immutable tests and sandbox configuration. CI runs the backend suite and TypeScript/production build on Windows and Linux.
+Tests exercise the real fail-before/pass-after workflow, API review and exports, and the execution boundary. The reliability suite covers worker crashes, lease fencing, simultaneous claims, injected SQLite failures, malformed candidates, and Docker cancellation. Boundaries for patch integrity, job transitions, and paths are also tested with Hypothesis. CI builds the frontend on Windows and Linux and runs live Docker checks for unittest, offline pytest, and coverage.
 
 ## Deliberate boundaries
 
-Repository repair supports standard-library Python and `unittest`. Approval takes place locally. The explicit publish command creates a repair branch and a draft PR. Merging stays in GitHub's review workflow.
+Approval takes place locally. The explicit publish command creates a repair branch and a draft PR. Merging stays in GitHub's review workflow.
 
 Docker resource restrictions and static AST checks reduce risk; neither makes this suitable for executing hostile public repositories as a shared service. Review [the threat model](docs/SECURITY.md) before enabling real runs.
 

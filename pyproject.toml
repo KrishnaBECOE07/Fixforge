@@ -7,10 +7,11 @@ name = "fixforge"
 version = "0.2.0"
 description = "Evidence-first software repair, with a human at the merge gate."
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "pydantic>=2.9,<3"]
+dependencies = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "pydantic>=2.9,<3",
+                "packaging>=24,<27", "cryptography>=44,<50"]
 
 [project.optional-dependencies]
-dev = ["httpx>=0.27,<1", "pytest>=8,<10"]
+dev = ["httpx>=0.27,<1", "pytest>=8,<10", "hypothesis>=6,<7"]
 
 [project.scripts]
 fixforge = "fixforge.__main__:main"

@@ -6,7 +6,7 @@ from zipfile import ZipFile
 import pytest
 
 from fixforge.config import GitHubTarget, Settings
-from fixforge.publisher import _push_branch, check_publication_access, publish_repair
+from fixforge.publisher import _push_branch, approval_target, check_publication_access, publish_repair
 
 
 BASE = "a" * 40
@@ -31,18 +31,25 @@ def test_publication_checks_bundle_size_before_invoking_git(tmp_path, monkeypatc
 @pytest.fixture
 def publication(tmp_path, monkeypatch):
     run = dict(repository_id="pilot", repo="owner / project", number=5,
-               issue_url=f"https://github.com/{REPO}/issues/5", body="Private issue text")
+               issue_url=f"https://github.com/{REPO}/issues/5", body="Private issue text",
+               source_revision={"commit": BASE},
+               evidence={"patch_sha256": RECEIPT["patch_sha256"], "manifest_sha256": RECEIPT["evidence_manifest_sha256"]})
     settings = Settings(data_dir=tmp_path, repositories={"pilot": tmp_path},
                         github_targets={"pilot": GitHubTarget(REPO, "main")}, github_publish_token="test-only")
+    run["decision"] = {"publication_target": approval_target(settings, run)}
     calls = []
     refs = {"main": BASE}
     pulls = []
     state = {}
 
     class Response(io.BytesIO):
-        def __init__(self, status, data):
+        def __init__(self, status, data, headers=None):
             super().__init__(json.dumps(data).encode())
             self.status = status
+            self.headers = headers or {}
+
+        def getheader(self, name):
+            return self.headers.get(name)
 
     class Connection:
         def __init__(self, host, *, timeout):
@@ -53,6 +60,12 @@ def publication(tmp_path, monkeypatch):
             assert path.startswith(f"/repos/{REPO}/")
             url = urlsplit(path.removeprefix(f"/repos/{REPO}"))
             calls.append((method, url.path))
+            if state.get("rate_limit") and method == "GET":
+                self.response = Response(429, {}, {"Retry-After": str(state.pop("rate_limit"))})
+                return
+            if state.get("secondary_limit") and method == "GET":
+                self.response = Response(403, {"message": "You have exceeded a secondary rate limit."})
+                return
             if method == "GET" and url.path.startswith("/git/ref/heads/"):
                 branch = url.path.removeprefix("/git/ref/heads/")
                 if branch == BRANCH and branch in refs and state.get("hidden_reads", 0):
@@ -82,6 +95,8 @@ def publication(tmp_path, monkeypatch):
                             base=dict(ref="main", sha=state.get("created_base", BASE), repo={"full_name": REPO}),
                             head=dict(ref=BRANCH, sha=HEAD, repo={"full_name": REPO}))
                 pulls.append(pull)
+                if state.get("creation_timeout"):
+                    raise TimeoutError("Response was lost after GitHub created the draft")
                 self.response = Response(422, {}) if state.get("creation_race") else Response(201, pull)
 
         def getresponse(self):
@@ -156,6 +171,48 @@ def test_retry_handles_concurrent_branch_and_draft_creation(publication):
     state.update(branch_race=True, creation_race=True)
     assert publish_repair(settings, run)["reused"] is True
     assert len(pulls) == 1 and calls.count(("POST", "/pulls")) == 1
+
+
+def test_lost_draft_response_reconciles_without_another_post(publication):
+    settings, run, _, pulls, calls, state = publication
+    state["creation_timeout"] = True
+    assert publish_repair(settings, run)["reused"] is True
+    assert publish_repair(settings, run)["reused"] is True
+    assert len(pulls) == 1 and calls.count(("POST", "/pulls")) == 1
+
+
+def test_github_rate_limit_retries_short_delays_and_surfaces_long_waits(publication, monkeypatch):
+    settings, _, _, _, calls, state = publication
+    delays = []
+    monkeypatch.setattr("fixforge.publisher.sleep", delays.append)
+    state["rate_limit"] = 3
+    check_publication_access(settings, "pilot")
+    assert delays == [3] and len(calls) == 2
+    state["rate_limit"] = 60
+    with pytest.raises(ValueError, match="Retry in 60 seconds"):
+        check_publication_access(settings, "pilot")
+    assert delays == [3] and len(calls) == 3
+    state["secondary_limit"] = True
+    with pytest.raises(ValueError, match="Retry in 60 seconds"):
+        check_publication_access(settings, "pilot")
+    assert delays == [3] and len(calls) == 4
+
+
+@pytest.mark.parametrize("change", ["target", "source", "patch", "evidence", "missing_approval"])
+def test_publication_rejects_changes_to_any_approved_field(publication, change):
+    settings, run, _, _, calls, _ = publication
+    if change == "target":
+        settings.github_targets["pilot"] = GitHubTarget("owner/other", "main")
+    elif change == "source":
+        run["source_revision"]["commit"] = "f" * 40
+    elif change == "missing_approval":
+        run["decision"].clear()
+    else:
+        field = "patch_sha256" if change == "patch" else "manifest_sha256"
+        run["evidence"][field] = "f" * 64
+    with pytest.raises(ValueError, match="GitHub destination was not approved"):
+        publish_repair(settings, run)
+    assert not calls
 
 
 @pytest.mark.parametrize("branch_race", [False, True])

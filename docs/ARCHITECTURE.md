@@ -13,7 +13,7 @@ flowchart LR
     Queue --> Original[Original source + new regression]
     Queue --> Patched[Patched source + same regression]
     Queue --> Restored[Restored original source + same regression]
-    Original --> Runner[Fixed unittest harness]
+    Original --> Runner[Fixed pytest or unittest harness]
     Patched --> Runner
     Restored --> Runner
     Runner --> Evidence[Hashes / logs / event chain]
@@ -60,7 +60,9 @@ Atomic transactions enforce admission, claim and review. Workers renew 30-second
 | `providers.py` | Deterministic fixture recipes, local Ollama and OpenAI adapters, GitHub issue reader |
 | `policy.py` | Allowed existing production edits, immutable existing tests, syntax/heuristic AST checks |
 | `sandbox.py` | Fixed commands, bounded logs/time and restricted Docker invocation |
-| `harness.py` | unittest discovery and structured result report |
+| `python_project.py` | Python version, test layout, dependency pins and approved wheel staging |
+| `harness.py` | pytest and unittest discovery, named results and optional statement coverage |
+| `github_app.py` | Repository-scoped installation tokens and signed webhook validation |
 | `store.py` | SQLite transactions, event hashes, evidence validation, review decisions and recovery |
 | `fixtures.py` | Three verified repair fixtures and one incorrect-patch challenge |
 | `web/src` | React workbench, investigation, diff, logs, evidence, setup and benchmark views |
@@ -100,6 +102,12 @@ Evidence v3 adds the execution receipt. The worker resolves the configured Docke
 Evidence v4 binds the complete candidate history. Request receipts record the model identity when reported, prompt template and input hashes, parameters, usage, response duration, stop reason, patch hash and verification result. Ollama records the installed model digest when available. OpenAI reserves estimated spend in SQLite before dispatch, including retry requests. [Ollama model listing](https://docs.ollama.com/api/tags)
 
 Evidence v5 binds the repository index and change receipt. Docker execution records include the enforced sandbox profile. Disposable snapshots are removed before review. The evidence retains the material needed for local review and Git handoff.
+
+The execution receipt binds the selected Docker image ID, actual Python version, sanitized test plan and exact staged wheel hashes. The source identity binds Python execution metadata. The isolated workload installs the approved wheels from read-only inputs in a bounded temporary filesystem. Optional coverage adds per-file statement counts to each gate receipt.
+
+The review decision binds the exact GitHub destination, commit, patch hash, and evidence hash. A per-run process lock coordinates publication across the API and CLI. GitHub App installation tokens stay in memory and refresh before expiry. SQLite stores signed webhook receipt metadata and deduplicates both delivery IDs and body hashes before processing.
+
+Operational metrics use first worker claims, job and candidate attempts, provider receipts, assessed checks and publication outcomes. Repair rates use completed runs. Queue wait measures submission to first claim. A failing regression counts as accepted when it passes the reproduction evidence gate. Docker timing covers completed test workloads, including offline dependency setup. The worker discards candidate copies during verification and sweeps abandoned directories under the managed workspace.
 Local hashes detect accidental alteration and inconsistent artifacts. They do not establish externally verifiable authorship or resist an attacker who can rewrite the entire database and recompute the chain. The evidence directory and database contain source code and should be treated as private.
 
 ## API
@@ -117,6 +125,8 @@ Local hashes detect accidental alteration and inconsistent artifacts. They do no
 | GET | `/api/runs/{id}/export/evidence` | Full JSON record |
 | GET | `/api/runs/{id}/export/review` | Markdown review description |
 | GET | `/api/metrics` | Local observed run metrics |
+| POST | `/api/github/webhook` | Accept a signed GitHub delivery |
+| GET | `/api/github/deliveries` | Latest local delivery receipts |
 
 The UI polls every 1.6 seconds. This is adequate for one operator; paginated summaries, event streaming and artifact separation become necessary as run count grows. Current list responses include full logs and file contents.
 

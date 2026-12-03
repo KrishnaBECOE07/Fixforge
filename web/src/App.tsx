@@ -6,7 +6,7 @@ import { ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Braces,
   GitPullRequest, Layers3, LoaderCircle, LockKeyhole, Monitor, Moon, Play, Plus,
   Search, Settings2, ShieldCheck, Sparkles, Sun, Terminal, Workflow, X, XCircle } from 'lucide-react'
 import { api } from './api'
-import { active, duration, matchesSource, ModelOutcomes, providerNames, WorkspaceOverview } from './RunAnalytics'
+import { active, duration, matchesSource, ModelOutcomes, Operations, providerNames, WorkspaceOverview } from './RunAnalytics'
 import type { RunSource } from './RunAnalytics'
 import { isReady, RepairReadiness } from './RepairReadiness'
 import { PublishedEvaluation } from './PublishedEvaluation'
@@ -210,7 +210,8 @@ export default function App() {
     if (!selected?.evidence) return
     setBusy(true)
     try {
-      const updated = await api<Run>(`/runs/${selected.id}/review`, {decision, note, patch_sha256: selected.evidence.patch_sha256})
+      const updated = await api<Run>(`/runs/${selected.id}/review`, {decision, note, patch_sha256: selected.evidence.patch_sha256,
+        publication_target_sha256: selected.review_publication_target?.sha256})
       if (selectedId.current === updated.id) setSelected(updated)
       await refresh()
       announce(decision === 'approve' ? 'Exact patch approved locally. Your review package is ready to export.' : 'Patch rejected. The decision is saved.')
@@ -323,6 +324,7 @@ export default function App() {
         {page === 'benchmarks' && <>
           <PageHeading title="Benchmark lab" description="Compare local model outcomes, read the published evaluation, or run a curated case." />
           <PublishedEvaluation />
+          {metrics?.operational && <Operations metrics={metrics.operational} />}
           <ModelOutcomes outcomes={metrics?.model_outcomes} runs={runs} loading={loading} />
           <section aria-labelledby="regression-challenge-title">
             <div className="section-heading"><div>
@@ -614,6 +616,7 @@ function RunDetail({run, config, busy, onBack, onReview, onCancel, notify, onRet
   const complete = !!run.evidence
   const publication = run.integrity_valid === true ? latestPublication ?? run.publication : undefined
   const blockedPublication = publicationBlock(run, config)
+  const approvalDestination = run.review_publication_target ?? run.decision?.publication_target
   const model = run.provider_record?.model || run.reviewed_model
   const expectedBlock = run.expected_outcome === 'blocked' && run.status === 'failed' && run.checks.length === 3 &&
     run.checks[0].assessment?.accepted && run.checks[1].assessment?.accepted && run.checks[2].assessment?.accepted === false
@@ -668,6 +671,9 @@ function RunDetail({run, config, busy, onBack, onReview, onCancel, notify, onRet
           ? <p>Recorded <time dateTime={run.decision.at}>{dateTime.format(new Date(run.decision.at))}</time> for this exact patch.</p>
           : <p>Inspect the changes and test evidence before recording a decision. Approval is saved locally.</p>}
         {run.decision?.note && <p className="decision-note">“{run.decision.note}”</p>}
+        {approvalDestination && <p>GitHub destination <code>{approvalDestination.repo}</code> · <code>{approvalDestination.base}</code>
+          {approvalDestination.source_commit && <> · <code title={approvalDestination.source_commit}>
+            {approvalDestination.source_commit.slice(0, 12)}</code></>}</p>}
         {run.status === 'review' && <textarea aria-label="Review note" placeholder="Add a review note (optional)…" rows={2} maxLength={2000} value={note} onChange={e => setNote(e.target.value)} />}
       </div>
       {run.status === 'review' && <div className="review-buttons">
@@ -815,11 +821,16 @@ function Diff({change}: {change: Change}) {
 }
 function TestLog({check}: {check: TestCheck}) {
   const outcomes = check.report?.outcomes
+  const coverage = check.report?.coverage && Object.entries(check.report.coverage)
   return <>
     {check.assessment && <div className={`assessment-note ${check.assessment.accepted ? 'accepted' : 'declined'}`}>
       {check.assessment.accepted ? <ShieldCheck size={18} /> : <XCircle size={18} />}
       <div><b>{check.assessment.reason}</b><small>Test identity digest <code>{check.assessment.test_identity_sha256.slice(0, 20)}…</code></small></div>
     </div>}
+    {!!coverage?.length && <details className="named-tests">
+      <summary>Statement coverage by file</summary>
+      <ul>{coverage.map(([path, counts]) => <li key={path}><code>{path}</code> · {counts.covered} of {counts.statements}</li>)}</ul>
+    </details>}
     {outcomes && <div className="named-tests"><h3>Named test outcomes <span>{Object.keys(outcomes).length}</span></h3>
       <div className="named-test-list">{Object.entries(outcomes).map(([id, result]) => <div className={`named-test ${result.outcome}`} key={id}>
         {result.outcome === 'passed' ? <CheckCircle2 size={14} /> : <CircleDot size={14} />}
@@ -937,6 +948,8 @@ function ExecutionReceipt({execution}: {execution: NonNullable<Run['execution_re
       <div><dt>Runner</dt><dd>{execution.runner}{execution.architecture && ` · ${execution.architecture}`}</dd></div>
       {execution.image_id && <div><dt>Image ID</dt><dd><code>{execution.image_id}</code></dd></div>}
       {execution.python_version && <div><dt>Python</dt><dd>{execution.python_version}</dd></div>}
+      {execution.framework && <div><dt>Test framework</dt><dd>{execution.framework}</dd></div>}
+      {execution.dependency_lock_sha256 && <div><dt>Dependency lock SHA-256</dt><dd><code>{execution.dependency_lock_sha256}</code></dd></div>}
       <div><dt>Harness SHA-256</dt><dd><code>{execution.harness_sha256}</code></dd></div>
     </dl>
   </section>

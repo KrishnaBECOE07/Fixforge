@@ -19,6 +19,7 @@ TEST_TIMEOUT = 30
 SANDBOX_VERSION = 2
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 test_control: ContextVar[tuple[str, Callable[[], None]] | None] = ContextVar("test_control", default=None)
+test_inputs: ContextVar[Path | None] = ContextVar("test_inputs", default=None)
 
 
 class SandboxUnavailable(ValueError):
@@ -123,7 +124,8 @@ def inspect_image(reference: str, env: dict[str, str]) -> tuple[str, str]:
     return identifier, architecture
 
 
-def docker_command(workspace: Path, image: str, name: str, *, apparmor: bool = False) -> list[str]:
+def docker_command(workspace: Path, image: str, name: str, *, apparmor: bool = False,
+                   inputs: Path | None = None) -> list[str]:
     if not IMAGE_ID.fullmatch(image):
         raise ValueError("Sandbox execution requires a resolved SHA-256 image ID")
     security = ["--security-opt=no-new-privileges"]
@@ -131,6 +133,11 @@ def docker_command(workspace: Path, image: str, name: str, *, apparmor: bool = F
         security.append("--security-opt=apparmor=docker-default")
     proxy_env = [f"--env={key}=" for name in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
                  for key in (name, name.lower())]
+    input_mounts = []
+    if inputs is not None:
+        input_mounts.extend(["--mount", f"type=bind,source={inputs.resolve()},target=/inputs,readonly"])
+        if (inputs / "requirements.lock").is_file():
+            input_mounts.append("--tmpfs=/packages:rw,exec,nosuid,nodev,size=96m,nr_inodes=16384,mode=1777")
     return ["docker", "run", "--pull=never", "--name", name,
             "--log-driver=local", "--log-opt=max-size=1m", "--log-opt=max-file=1", "--log-opt=compress=false",
             "--network=none", "--ipc=none", "--cgroupns=private", "--read-only", "--cap-drop=ALL", *security,
@@ -138,11 +145,13 @@ def docker_command(workspace: Path, image: str, name: str, *, apparmor: bool = F
             "--ulimit=core=0:0", "--user=65534:65534", "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m,nr_inodes=4096,mode=1777",
             "--mount", f"type=bind,source={workspace.resolve()},target=/workspace,readonly",
             "--mount", f"type=bind,source={HARNESS.resolve()},target=/harness.py,readonly",
+            *input_mounts,
             "--workdir=/workspace", "--no-healthcheck", "--init=false", *proxy_env,
             "--entrypoint=/usr/bin/env", image,
             "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C.UTF-8",
             f"FIXFORGE_ISOLATION={'apparmor' if apparmor else 'seccomp'}", "python",
-            "-I", "-S", "-B", "-u", "/harness.py", "/workspace", "--sandbox"]
+            "-I", "-S", "-B", "-u", "/harness.py", "/workspace", "--sandbox",
+            *(["/inputs"] if inputs is not None else [])]
 
 
 def cleanup_interrupted_tests(run_id: str, attempt: int) -> None:
@@ -191,7 +200,8 @@ def run_tests(workspace: Path, trusted_demo: bool, image: str, label: str) -> di
             raise SandboxUnavailable(str(exc)) from None
         if actual_image != image:
             raise SandboxUnavailable("The execution daemon did not return the pinned sandbox image.")
-        command = docker_command(workspace, image, name, apparmor=bool(profile["apparmor"]))
+        inputs = test_inputs.get()
+        command = docker_command(workspace, image, name, apparmor=bool(profile["apparmor"]), inputs=inputs)
     started = time.monotonic()
     chunks: list[bytes] = []
     retained = 0

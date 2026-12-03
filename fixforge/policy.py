@@ -16,7 +16,8 @@ def validate_proposal(root: Path, originals: dict[str, str], proposal: dict, reg
             regression_change(proposal.get("regression"), originals, regression_path)]
 
 
-def validate_production_edits(root: Path, originals: dict[str, str], edits: object) -> list[dict]:
+def validate_production_edits(root: Path, originals: dict[str, str], edits: object, *,
+                              protected_tests: frozenset[str] = frozenset()) -> list[dict]:
     if not isinstance(edits, list) or not 1 <= len(edits) <= 5:
         raise ValueError("A patch must change between one and five production files")
     seen, files = set(), []
@@ -25,7 +26,7 @@ def validate_production_edits(root: Path, originals: dict[str, str], edits: obje
         safe_path(root, path)
         if path in seen or path not in originals or not path.endswith(".py"):
             raise ValueError("Edits must target distinct indexed Python files")
-        if is_test_path(path):
+        if path in protected_tests or is_test_path(path):
             raise ValueError("Existing tests cannot be modified")
         if not isinstance(content, str) or len(content.encode()) > MAX_FILE_BYTES:
             raise ValueError("Patch content is missing or exceeds size limit")

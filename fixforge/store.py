@@ -24,6 +24,10 @@ class QueueFull(ValueError):
     pass
 
 
+class DuplicateDelivery(ValueError):
+    pass
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -59,6 +63,13 @@ class Store:
                 CREATE TABLE IF NOT EXISTS cloud_reservations (
                     id TEXT PRIMARY KEY, cost_microusd INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS github_deliveries (
+                    delivery_id TEXT PRIMARY KEY, payload_sha256 TEXT NOT NULL UNIQUE,
+                    event TEXT NOT NULL, installation_id INTEGER, repo TEXT, action TEXT,
+                    received_at TEXT NOT NULL, processed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS github_pending_deliveries
+                    ON github_deliveries(received_at) WHERE processed_at IS NULL;
             """)
             db.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
@@ -122,6 +133,57 @@ class Store:
         with self.connect() as db:
             rows = db.execute("SELECT data FROM runs ORDER BY created_at DESC").fetchall()
         return [json.loads(row["data"]) for row in rows]
+
+    def enqueue_github_delivery(self, delivery: dict) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM github_deliveries WHERE delivery_id=? OR payload_sha256=?",
+                          (delivery["delivery_id"], delivery["payload_sha256"])).fetchone():
+                raise DuplicateDelivery("GitHub webhook delivery has already been received.")
+            if db.execute("SELECT count(*) FROM github_deliveries WHERE processed_at IS NULL").fetchone()[0] >= 500:
+                raise QueueFull("GitHub webhook queue is temporarily full.")
+            db.execute("""INSERT INTO github_deliveries
+                          (delivery_id, payload_sha256, event, installation_id, repo, action, received_at)
+                          VALUES (:delivery_id, :payload_sha256, :event, :installation_id, :repo, :action, :received_at)""",
+                       {**delivery, "received_at": now()})
+
+    def process_github_delivery(self, invalidate: Callable[[int], None]) -> bool:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT delivery_id, event, installation_id FROM github_deliveries
+                                WHERE processed_at IS NULL ORDER BY received_at LIMIT 1""").fetchone()
+            if row is None:
+                return False
+            if row["event"] in {"installation", "installation_repositories"}:
+                invalidate(row["installation_id"])
+            db.execute("UPDATE github_deliveries SET processed_at=? WHERE delivery_id=?", (now(), row["delivery_id"]))
+            return True
+
+    def github_deliveries(self) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("""SELECT delivery_id, event, repo, action, received_at, processed_at
+                                 FROM github_deliveries ORDER BY received_at DESC LIMIT 100""").fetchall()
+            return [dict(row) for row in rows]
+
+    def record_publication(self, run_id: str, result: dict | None) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = json.loads(self._row(db, run_id)["data"])
+            changes = {"publication_attempts": run.get("publication_attempts", 0) + 1}
+            if result is None:
+                changes["publication_failures"] = run.get("publication_failures", 0) + 1
+            else:
+                changes["publication"] = result
+            self._write(db, run, **changes)
+
+    def record_docker_check(self, run_id: str, duration_ms: int) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._row(db, run_id)
+            self._owned(row)
+            run = json.loads(row["data"])
+            self._write(db, run, docker_duration_ms=run.get("docker_duration_ms", 0) + duration_ms,
+                        docker_checks=run.get("docker_checks", 0) + 1)
 
     @staticmethod
     def _row(db: sqlite3.Connection, run_id: str) -> sqlite3.Row:
@@ -203,7 +265,8 @@ class Store:
             db.execute("""UPDATE runs SET lease=?, heartbeat_at=?, lease_until=?, job_attempts=? WHERE id=?""",
                        (token, stamp, stamp + LEASE_SECONDS, attempt, run_id))
             self._event(db, run, "starting", "Worker claimed repair", f"Execution attempt {attempt}.",
-                        status="running", job_attempt=attempt, retry_at=None, error=None, evidence=None,
+                        status="running", job_attempt=attempt, first_started_at=run.get("first_started_at") or now(),
+                        retry_at=None, error=None, evidence=None,
                         files=[], checks=[], provider_record=None, provider_timed_out=False, failure_kind=None)
             return token
 
@@ -290,7 +353,8 @@ class Store:
             db.execute("INSERT INTO cloud_reservations VALUES (?, ?)", (request_id, cost))
 
     def decide(self, run_id: str, decision: str, patch_digest: str, note: str,
-               *, source_check: Callable[[dict], None] | None = None) -> dict:
+               *, source_check: Callable[[dict], None] | None = None,
+               publication_target: Callable[[dict], dict | None] | None = None) -> dict:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -313,6 +377,8 @@ class Store:
                        decision=dict(action=decision, patch_sha256=patch_digest, note=note, at=now(),
                                      source_identity_sha256=(run.get("source_revision") or {}).get("identity_sha256"),
                                      evidence_manifest_sha256=run["evidence"]["manifest_sha256"]))
+            if decision == "approve" and publication_target is not None:
+                run["decision"]["publication_target"] = publication_target(run)
             db.execute("UPDATE runs SET updated_at=?, status=?, data=? WHERE id=?",
                        (run["updated_at"], run["status"], canonical(run), run_id))
         return run
