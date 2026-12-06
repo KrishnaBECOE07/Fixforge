@@ -1,39 +1,51 @@
 # FixForge
 
-**FixForge turns a Python bug report into a patch you can verify and review.**
+**Turn Python bug reports into patches backed by test evidence.**
 
-The workbench runs the original test suite, reproduces the defect with a new regression, checks the patch, then restores the original code and confirms the same failure returns. Reviewers can inspect the diff, named test outcomes, and source revision before approving the exact patch. An approved repository repair can then be published as a GitHub draft PR.
+FixForge is a local AI repair workbench that runs a regression against the original, patched, and restored code. Review the diff and named test outcomes, approve the exact patch, then publish an approved repository repair as a GitHub draft PR.
 
-[Quick start](#quick-start) · [Workbench preview](#workbench-preview) · [Four-case evaluation](examples/evaluation/README.md) · [Published billing repair](https://github.com/KrishnaBECOE07/Fixforge/pull/12) · [Architecture](docs/ARCHITECTURE.md)
+[Watch the demo](#20-second-demo) · [Run it locally](#quick-start) · [See a real repair](#real-repair-results) · [Explore the architecture](docs/ARCHITECTURE.md)
 
-## Workbench preview
+[![Verify FixForge](https://github.com/KrishnaBECOE07/Fixforge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KrishnaBECOE07/Fixforge/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-306998)](pyproject.toml)
+[![React and TypeScript](https://img.shields.io/badge/UI-React%20%2B%20TypeScript-176c69)](web/package.json)
 
-These screenshots show the redesigned workbench in [draft PR #11](https://github.com/KrishnaBECOE07/Fixforge/pull/11). The quick start below follows the interface on `main`.
+## 20-second demo
 
-![FixForge workbench in light mode with curated repair activity](docs/screenshots/readme/workbench-light.jpg)
+A zero-value invoice crashes with `ZeroDivisionError`. Watch FixForge reproduce the crash, verify a two-line guard, and restore the original code to confirm the same failures return.
 
-[Dark mode with AI repair activity](docs/screenshots/readme/workbench-dark.jpg) · [Benchmark Lab](docs/screenshots/readme/benchmark-lab.jpg) · [System diagnostics](docs/screenshots/readme/system-diagnostics.jpg)
+[![FixForge payment demo showing two failing regression tests, a two-line fix, four passing tests, and the restored-code replay](docs/demo/payment-repair.gif)](docs/demo/README.md)
 
-<details>
-<summary>See the verified billing repair and its GitHub draft</summary>
+The built-in demo uses a curated patch and runs real Python tests. [Read the step-by-step walkthrough](docs/demo/README.md).
 
-![Verified billing patch with four accepted Docker gates, human approval, and the published draft PR](docs/screenshots/readme/published-billing-repair.jpg)
+## How verification works
 
-</details>
+| Gate | What FixForge checks |
+| --- | --- |
+| **Baseline** | The existing tests pass on the original source. |
+| **Reproduce** | The new regression fails on the original source while existing tests stay green. |
+| **Verify** | The same named tests all pass with the patch applied. |
+| **Replay** | Restoring the original production code brings back the same regression failures. |
 
-The scheduling pilot records a real Ollama-generated patch that passed all four Docker gates, received human approval, and was published as draft PR #12. The evaluation documents a separate repeat on the same four defects, with two repairs passing independent tests. [Billing repair record](examples/pilot/README.md#recorded-billing-repair) · [Evaluation repeat](examples/evaluation/README.md#operator-regression-repeat-on-29-november-2026) · [Payment repair walkthrough](docs/demo/README.md)
+The workbench records the source revision, test outcomes, execution environment, and patch digest. Approval is tied to that digest. You can export the patch and evidence or publish an approved repository repair as a draft PR.
 
 ## Quick start
 
-Clone the repository and open a terminal in the clone. You need Python 3.11+ and Node.js 20.19+ / 22.12+. The curated demo runs locally without an API key, a model, or Docker.
+Install **Python 3.11+** and **Node.js 20.19+ on the 20.x line or Node.js 22.12+**. The sample runs without an API key, an LLM, or Docker.
 
-On Windows, from this folder:
+```bash
+git clone https://github.com/KrishnaBECOE07/Fixforge.git
+cd Fixforge
+```
+
+**Windows (PowerShell)**
 
 ```powershell
 .\start.ps1
 ```
 
-If your PowerShell policy disallows scripts, use the manual commands below. There is no need to change the policy.
+<details>
+<summary>Windows manual setup</summary>
 
 ```powershell
 python -m venv .venv
@@ -45,172 +57,46 @@ cd ..
 .\.venv\Scripts\python.exe -m fixforge
 ```
 
-On macOS/Linux, use `.venv/bin/python` and replace `npm.cmd` with `npm`.
+</details>
 
-Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)** and select **Try a live demo**. Open **Test evidence** to inspect the four gates, then **Code changes** to review the patch. The API reference is at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+<details>
+<summary>macOS or Linux setup</summary>
 
-The app persists run history, test logs, source receipts and patch snapshots in `.fixforge/`. It binds to loopback and supports one local operator. Keep one server process running for each data directory.
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.lock
+(cd web && npm ci && npm run build)
+.venv/bin/python -m fixforge
+```
 
-## What works today
+</details>
 
-- React/TypeScript repair workbench with live run updates, search, activity filters and a review gate.
-- Python AST indexing: functions, classes, imports, source hashes and lexical relevance ranking.
-- A bounded repair state machine with SQLite history and interrupted-worker recovery.
-- Three curated demo cases running actual Python tests: zero-value payments, empty pagination and whitespace normalization.
-- Local Ollama and OpenAI Responses adapters with structured proposals, local schema validation, one bounded attempt and usage receipts for standard-library Python repositories.
-- Local source review before inference. The review binds the issue text and Python files to the model and source revision.
-- Public/private GitHub **issue reading**, with an optional server-side token.
-- Separate original and patched snapshots; your checkout remains untouched.
-- Four verification gates: existing named tests pass; new regression fails on original code while existing tests stay green; the identical named suite passes after the fix; restoring original production code reproduces the same failures.
-- Failure classification rejects test-authoring, collection, dependency/import and interrupted execution errors as defect proof.
-- Git commit/status and Python-content fingerprints, checked during capture, before sealing evidence and again before approval of repository repairs.
-- Docker runner for all repository/AI code; no local fallback. Trusted, fixed demo code can use local Python.
-- Evidence v3 binds the source revision, issue, explanation, provider receipt, patch, test logs and execution environment to a linked event history. Every Docker check in a run uses the same local image ID and records it alongside the test harness hash.
-- Approval/rejection bound to the exact verified patch digest.
-- Downloads: unified `.patch`, full evidence `.json`, and a Markdown review description.
-- Local Git handoff for an approved repair at a clean commit, with the patch and evidence in one ZIP.
-- Explicit publication of an approved repair to GitHub as a draft pull request from the workbench or CLI.
-- The Benchmark Lab shows local AI outcomes grouped by model and regression author, including how many reached review, why runs stopped, and p50 and p95 run times. Curated demo counts are separate.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and select **Try a live demo**. Open **Test evidence** for the four gates and **Code changes** for the diff. The interactive API reference is at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+
+## Real repair results
+
+- **Billing repair published to GitHub.** Local Qwen3 4B produced a one-line fix for incorrect billing increments. It passed all four Docker gates with an operator-supplied regression, received human approval, and became [draft PR #12](https://github.com/KrishnaBECOE07/Fixforge/pull/12). [Run evidence](examples/pilot/README.md#recorded-billing-repair)
+- **Two of four defects resolved in an independent evaluation repeat.** The two accepted patches passed held-out tests using Qwen3 4B and operator-supplied regressions on the four authored cases. [Case results and reproduction commands](examples/evaluation/README.md#operator-regression-repeat-on-29-november-2026)
+
+## Workbench preview
+
+The screenshots show the redesigned interface in [PR #11](https://github.com/KrishnaBECOE07/Fixforge/pull/11). The demo above runs on `main`.
+
+![FixForge workbench showing recent repair activity and run status](docs/screenshots/readme/workbench-light.jpg)
+
+[Dark mode](docs/screenshots/readme/workbench-dark.jpg) · [Benchmark Lab](docs/screenshots/readme/benchmark-lab.jpg) · [Verified billing repair](docs/screenshots/readme/published-billing-repair.jpg) · [System diagnostics](docs/screenshots/readme/system-diagnostics.jpg)
 
 ## Try a real repository
 
-v0.2 supports **small Python repositories using standard-library dependencies and `unittest`**, with 1–200 discovered tests under `tests/test_*.py` (including the generated regression). Use `tests/__init__.py` for portable discovery and package subdirectories. Only Python files are copied; configuration, assets, data and installed dependencies are not copied. Limit: 200 files, 2 MB in total, 64 KB per file.
-
-1. Copy `.env.example` to `.env` if you haven't already created it.
-2. Choose [local Ollama](#run-ollama-locally) or set `OPENAI_API_KEY` and `FIXFORGE_MODEL` for OpenAI.
-3. Register a repository path in `FIXFORGE_REPOSITORIES`. The UI accepts registered IDs only.
-4. Start Docker Desktop with the Linux engine, then pull `python:3.11-slim` (or the image configured in `.env`). Tests never pull images automatically.
-5. Restart the FixForge server. Select **New repair → AI repository repair**.
-6. Supply an issue title and reproduction, or a GitHub issue URL. When the checkout has a GitHub target in `FIXFORGE_GITHUB_TARGETS`, FixForge checks that the issue belongs to that repository. The source review links to the issue and shows the text selected for inference.
-7. If you already have a failing test, expand **Supply a regression test** and paste a complete Python `unittest` module. The model proposes the production edits. Leave the field blank to ask the model for both the edits and the test.
-8. Select **Review source** to inspect what the model will receive, including any supplied test. Select **Start local repair** for Ollama or **Send to OpenAI and start** for OpenAI. Changes to the issue, test, checkout, or inference provider require a new review.
-
-Example configuration:
-
-```dotenv
-OPENAI_API_KEY=your-key-here
-FIXFORGE_MODEL=gpt-4.1
-FIXFORGE_REPOSITORIES={"my-api":"C:/dev/my-api"}
-```
-
-The preview works without a running model or Docker. It shows the issue text, optional regression and up to 20 ranked Python files. The test shares the source budget with the selected files. FixForge blocks common credential patterns and checks supplied tests against its Python test policy. All repairs go through the same four verification gates. The inference receipt records the model, reviewed digest, file paths and token counts when the provider reports them.
+Register a small Python repository, choose an inference provider, and use Docker for verification. The [workbench guide](docs/WORKBENCH_GUIDE.md#try-a-real-repository) covers repository limits, source review, and the GitHub draft workflow.
 
 ### Run Ollama locally
 
-Start the Linux Docker engine. Run these commands once to start Ollama and download the model:
+Use local Ollama for model inference without an API key. The [Ollama setup guide](docs/WORKBENCH_GUIDE.md#run-ollama-locally) covers starting the model, configuring `.env`, and running the readiness check.
 
-```powershell
-docker run --detach --name fixforge-ollama --restart unless-stopped --publish 127.0.0.1:11434:11434 --volume fixforge-ollama-models:/root/.ollama --env OLLAMA_NO_CLOUD=1 --env OLLAMA_NUM_PARALLEL=1 ollama/ollama:0.40.17
-docker exec fixforge-ollama ollama pull qwen3:4b
-```
+## Project documentation
 
-A native Ollama installation also works. Start it with `OLLAMA_NO_CLOUD=1` and pull `qwen3:4b`. FixForge connects directly to `127.0.0.1:11434` and checks that the configured model is local. [Ollama on Windows](https://docs.ollama.com/windows) · [Ollama local-only mode](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
-
-For the portable Windows release, run this from the folder containing `ollama.exe`. Keep it running while you use FixForge.
-
-```powershell
-$env:OLLAMA_NO_CLOUD = '1'
-$env:OLLAMA_HOST = '127.0.0.1:11434'
-.\ollama.exe serve
-```
-
-Set these variables in the existing `.env`, then restart FixForge. Ollama requires no API key.
-
-```dotenv
-FIXFORGE_INFERENCE_PROVIDER=ollama
-FIXFORGE_OLLAMA_MODEL=qwen3:4b
-```
-
-Run `python -m fixforge doctor` to check the model, registered checkout and Docker test image. Use `docker start fixforge-ollama` to restart the container if you stopped it manually.
-
-## Bound inference requests
-
-Configure `FIXFORGE_MAX_OUTPUT_TOKENS` (256–16,000) and `FIXFORGE_MAX_CONTEXT_CHARS` (1,000–120,000) in `.env`. OpenAI defaults are 10,000 output tokens, 90,000 selected source characters and a 90-second request timeout (`FIXFORGE_PROVIDER_TIMEOUT_SECONDS`, 5–120). Ollama caps the shared budgets at 4,096 output tokens and 16,000 selected source characters and uses an 8,192-token context window. Its default timeout is 300 seconds (`FIXFORGE_OLLAMA_TIMEOUT_SECONDS`, 5–600) to allow local hardware time to generate a repair. Each run makes one model attempt. Reported token usage is retained even for incomplete or schema-invalid provider responses when available.
-
-Ollama proposes a text replacement for each edited file. FixForge requires the original text to match exactly once in the reviewed source before reconstructing the file and applying the same patch policy and verification gates.
-
-The workbench shows named outcomes and a reason for each gate. Source, inference and execution receipts appear in the Evidence record. Earlier records remain readable. Start a new run to capture the execution receipt.
-
-## Pilot repository
-
-The [scheduling pilot](examples/pilot/README.md) contains three bugs and five passing baseline tests. Run `python -m fixforge doctor` from the project environment to check the configured provider, registered repositories, Linux Docker engine and pre-pulled image.
-
-For the separate Docker smoke test, pre-pull `python:3.11-slim`, set `FIXFORGE_TEST_DOCKER=1`, and run `python -m pytest -q tests/test_real_repository.py -k test_docker_runs_all_four_gates`. It exercises all four gates with a fixture patch and needs no provider key. The Linux CI job runs the same check.
-
-## Prepare a Git handoff
-
-After approving a repository repair, copy its run ID from the workbench and run this from the FixForge folder.
-
-```powershell
-.\.venv\Scripts\python.exe -m fixforge handoff RUN_ID
-```
-
-The command requires a registered Git repository root at the same clean commit and Python source snapshot used for verification. Git must have the base objects locally. The ZIP appears under `.fixforge/handoffs/` (or under the configured data directory). It contains `repair.bundle`, the approved diff, the evidence JSON, the review description, and `handoff.json` with the base commit, prepared commit, branch and hashes.
-
-To import the prepared branch, extract the ZIP and run these commands in a clone that contains the recorded base. Use the branch name printed by the handoff command or listed in `handoff.json`.
-
-```powershell
-$bundle = 'C:/path/to/extracted/repair.bundle'
-$branch = 'codex/fixforge-RUN_ID'
-git bundle verify $bundle
-git fetch --no-tags $bundle "refs/heads/${branch}:refs/heads/${branch}"
-git show --stat $branch
-```
-
-Git imports the branch while keeping the current checkout in place. See the [Git bundle reference](https://git-scm.com/docs/git-bundle) for its base-commit prerequisites.
-
-## Publish a GitHub draft
-
-1. Choose the GitHub repository and base branch for a registered checkout. The branch must point to the exact Git commit FixForge verifies. Start a fresh repair if it has moved.
-2. Create a fine-grained token scoped to that repository with **Contents** and **Pull requests** read/write. Put the token in your local `.env`. GitHub also supports an installation token with the same repository permissions. [Manage GitHub tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
-
-   ```dotenv
-   FIXFORGE_GITHUB_TARGETS={"my-api":{"repo":"owner/my-api","base":"main"}}
-   FIXFORGE_GITHUB_PUBLISH_TOKEN=
-   ```
-
-3. Restart the workbench after changing `.env`. On an approved Git repair, select **Review GitHub destination**, confirm the repository, base, and patch, then select **Publish draft PR**. The workbench shows the pull request link after GitHub confirms it.
-
-   To publish from the CLI, run:
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m fixforge publish RUN_ID
-   ```
-
-FixForge creates an isolated repair branch and opens a draft PR with the verified base, prepared commit, patch digest and evidence digest. The local evidence archive stays on disk. Repeating publication reuses the matching PR. If the branch was pushed before GitHub confirmed the draft, publication can resume with the same commit. GitHub accepts a branch name for the base, so FixForge checks the base SHA in the returned draft as well. If the base moves during creation, FixForge reports the draft URL and the mismatch for review. [GitHub pull request API](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
-
-## Development
-
-Build the UI once before starting the Python server. During UI development, run the engine on port 8000 and Vite in a second terminal:
-
-```powershell
-cd web
-npm run dev
-```
-
-Vite proxies `/api` to the engine. Open the printed local port 5173 URL. The main Python app serves the production build at port 8000.
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-cd web
-npm run build
-```
-
-Tests execute the real fail-before/pass-after workflow and negative verification paths, API review and exports, integrity checks, path restrictions, immutable tests and sandbox configuration. CI runs the backend suite and TypeScript/production build on Windows and Linux.
-
-## Deliberate boundaries
-
-Repository repair supports standard-library Python and `unittest`. Approval takes place locally. The explicit publish command creates a repair branch and a draft PR. Merging stays in GitHub's review workflow.
-
-Docker resource restrictions and static AST checks reduce risk; neither makes this suitable for executing hostile public repositories as a shared service. Review [the threat model](docs/SECURITY.md) before enabling real runs.
-
-## Project documents
-
-- [Full product and delivery plan](docs/PROJECT_PLAN.md): differentiation, dated milestones, acceptance gates, evaluation, costs and launch plan.
-- [Architecture](docs/ARCHITECTURE.md): workflow, modules, API, data and design decisions.
-- [Security model](docs/SECURITY.md): trust boundaries and remaining risks.
-- [Development log](docs/DEVELOPMENT_LOG.md): what was built and verified today.
-
-## Technical references
-
-The integration contracts follow the official [OpenAI Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create), [Docker run documentation](https://docs.docker.com/engine/containers/run/), and [GitHub pull request API reference](https://docs.github.com/en/rest/pulls/pulls).
+- [Architecture](docs/ARCHITECTURE.md) · Python AST indexing, FastAPI, SQLite, Docker verification, and the React workbench.
+- [Workbench guide](docs/WORKBENCH_GUIDE.md) · Repository setup, provider settings, Git handoff, GitHub publication, and development.
+- [Security model](docs/SECURITY.md) · Local operation, source disclosure, and the test execution boundary.
+- [Evaluation report](examples/evaluation/README.md) · Case-level outcomes and reproduction commands.
